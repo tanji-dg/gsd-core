@@ -52,15 +52,17 @@ Then proceed directly to `determine_next_action`. (Route 0 and `prior_phase_comp
 If found, or if STATE.md shows `paused_at`, do not route forward: the next action is `/gsd:resume-work` (Route 8). Skip Gate 1 and the other gates and routes and continue at `show_and_execute`.
 
 **Gate 1: Unresolved checkpoint**
-Check if `.planning/.continue-here.md` exists:
+Check if any `.planning/.continue-here*.md` exists (the name is keyed by role or session id — see pause-work):
 ```bash
-[ -f .planning/.continue-here.md ]
+for f in .planning/.continue-here*.md; do
+  if [ -e "$f" ]; then echo "$f"; break; fi
+done 2>/dev/null || true
 ```
 If found:
 ```
 ⛔ Hard stop: Unresolved checkpoint
 
-`.planning/.continue-here.md` exists — a previous session left
+`.planning/.continue-here*.md` exists — a previous session left
 unfinished work that needs manual review before advancing.
 
 Read the file, resolve the issue, then delete it to continue.
