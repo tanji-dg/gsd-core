@@ -45,15 +45,17 @@ Print a one-line warning: `⚠ --force: skipping safety gates`
 Then proceed directly to `determine_next_action`. (Route 0 and `prior_phase_completeness` are NOT reached under `--force`.)
 
 **Gate 0: Paused (#6431)**
-`/gsd:pause-work` always writes `.planning/HANDOFF.json`, whichever scope its `.continue-here.md` lands in, and `/gsd:resume-work` deletes it once resumed:
+`/gsd:pause-work` writes a per-session handoff — `.planning/HANDOFF.<session_id>.json`, or `.planning/HANDOFF.latest.<role_id>.json` for the session's role (legacy unkeyed `.planning/HANDOFF.json` is also recognised) — whichever scope its `.continue-here.md` lands in, and `/gsd:resume-work` deletes only this session's own once resumed (via `state session-resume`):
 ```bash
-[ -f .planning/HANDOFF.json ]
+gsd_run state sessions ${CLAUDE_CODE_SESSION_ID:+--session "$CLAUDE_CODE_SESSION_ID"} --raw 2>/dev/null || true
 ```
-If found, or if STATE.md shows `paused_at`, do not route forward: the next action is `/gsd:resume-work` (Route 8). Skip Gate 1 and the other gates and routes and continue at `show_and_execute`.
+If the `paused` field is `true` (this session's own handoff), or STATE.md shows `paused_at`, do not route forward: the next action is `/gsd:resume-work` (Route 8). Skip Gate 1 and the other gates and routes and continue at `show_and_execute`.
+(Other sessions' `HANDOFF*.json` in a shared `.planning/` do not pause this session.)
 
 **Gate 1: Unresolved checkpoint**
-Check if any `.planning/.continue-here*.md` exists (the name is keyed by role or session id — see pause-work):
+Check if any `.planning/.continue-here*.md` exists (the name is keyed by role or session id — see pause-work; legacy unkeyed `.planning/.continue-here.md` counts too). This session's own file (`.planning/.continue-here.${CLAUDE_CODE_SESSION_ID}.md`, or the role-keyed one for its role) is a hard stop; another session's file in a shared `.planning/` is that session's business — report it in one line and continue:
 ```bash
+[ -f ".planning/.continue-here.${CLAUDE_CODE_SESSION_ID:-none}.md" ] && echo "own checkpoint"
 for f in .planning/.continue-here*.md; do
   if [ -e "$f" ]; then echo "$f"; break; fi
 done 2>/dev/null || true
@@ -274,8 +276,9 @@ If all phases are complete:
 → Next action: `/gsd:complete-milestone`
 
 **Route 8: Paused → resume**
-If `.planning/HANDOFF.json` exists or STATE.md shows paused_at (Gate 0):
+If this session's own handoff exists — `.planning/HANDOFF.${CLAUDE_CODE_SESSION_ID}.json`, or `HANDOFF.latest.<role_id>.json` for this session's role (`gsd_run state sessions --raw` → `paused: true`) — or, legacy, STATE.md shows paused_at:
 → Next action: `/gsd:resume-work`
+(Other sessions' `HANDOFF*.json` in a shared `.planning/` do not pause this session.)
 </step>
 
 <step name="show_and_execute">
