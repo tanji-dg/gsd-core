@@ -201,6 +201,7 @@ describe('end to end (scratch git project)', () => {
   function run(dir, cfg, input, args = []) {
     const env = { ...process.env, CLAUDE_CONFIG_DIR: cfg };
     delete env.CLAUDE_CODE_SESSION_ID;
+    delete env.CLAUDE_PROJECT_DIR; // the hooks prefer it over cwd
     const r = runHookSeam(HOOK_PATH, args, { input: JSON.stringify({ cwd: dir, ...input }), env, timeoutMs: HOOK_TIMEOUT_MS });
     let json = null;
     try { json = JSON.parse(r.stdout); } catch { json = null; }

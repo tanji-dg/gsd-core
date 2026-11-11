@@ -56,7 +56,24 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   done_command: '',
   resume_skill: '',
   resume_command: '',
+  // What the clear command types after the resume ack (the resume hook cannot start a turn).
+  // '' = derived: `/<resume_skill>` when resume_skill is set, else DEFAULT_RESUME_PROMPT.
+  resume_prompt: '',
+  // Quiet gate: after the pause is done, wait until the session is inactive before /clear.
+  quiet_gate: true,
+  quiet_checks: 'status,children,subagents,human,queue,progress',
+  quiet_idle_s: 60,
+  quiet_human_s: 300,
+  quiet_poll_s: 60,
+  quiet_max_wait_min: 120,
+  quiet_subagent_stale_h: 6,
+  quiet_high_used_pct: 0,
+  quiet_child_match: 'shell-snapshots',
+  quiet_child_ignore: '',
 });
+
+const DEFAULT_RESUME_PROMPT = 'Resume from the injected handoff: start from its next action.';
+const QUIET_CHECKS_ALL = Object.freeze(['status', 'children', 'subagents', 'human', 'queue', 'progress']);
 
 const DEFAULT_PAUSE_SKILL = 'gsd-pause-work';
 
@@ -124,6 +141,46 @@ function readProjectConfig(root) {
   return readJson(path.join(root, '.planning', 'config.json')) || {};
 }
 
+function hasProjectConfig(dir) {
+  try { return fs.statSync(path.join(dir, '.planning', 'config.json')).isFile(); } catch (e) { return false; }
+}
+
+/**
+ * The project root a hook acts on. A hook's `cwd` is the session's CURRENT
+ * directory, which drifts (`cd .planning`, a subdirectory, a worktree) — reading
+ * `<cwd>/.planning/config.json` then silently disables autopause. Order:
+ * CLAUDE_PROJECT_DIR when it holds .planning/config.json; else the nearest
+ * ancestor of cwd (cwd included) that does; else cwd itself (found: false).
+ * Returns { root, how, found }.
+ */
+function resolveProjectRoot(cwd, env = process.env) {
+  const pd = env && typeof env.CLAUDE_PROJECT_DIR === 'string' ? env.CLAUDE_PROJECT_DIR.trim() : '';
+  if (pd && hasProjectConfig(path.resolve(pd))) return { root: path.resolve(pd), how: 'CLAUDE_PROJECT_DIR', found: true };
+  const start = path.resolve(cwd || process.cwd());
+  for (let d = start, i = 0; i < 128; i += 1) {
+    if (hasProjectConfig(d)) return { root: d, how: d === start ? 'cwd' : `ancestor of cwd (${start})`, found: true };
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  return { root: start, how: 'cwd (no .planning/config.json found)', found: false };
+}
+
+/**
+ * One log line when a project HAS .planning/config.json but autopause is off —
+ * written to <config>/logs/gsd-autopause.log (never into the project), once per
+ * (session, root, reason) so a disabled project does not log every turn.
+ */
+function logDisabledOnce(hookName, sid, cwd, resolved, reason) {
+  if (!resolved || !resolved.found) return false;
+  const key = `${hookName}|${sid}|${resolved.root}|${reason}`;
+  const marker = path.join(os.tmpdir(), `gsd-autopause-off-${String(sid || 'nosid').replace(/[^A-Za-z0-9._-]+/g, '_')}-${hookName}`);
+  try { if (fs.readFileSync(marker, 'utf8') === key) return false; } catch (e) { /* first time */ }
+  try { fs.writeFileSync(marker, key, 'utf8'); } catch (e) { /* best effort */ }
+  makeLogger(path.join(claudeHome(), 'logs', 'gsd-autopause.log'))(`${hookName} ${sid8(sid)} ${reason}: root=${resolved.root} (${resolved.how}) cwd=${cwd} config=${path.join(resolved.root, '.planning', 'config.json')}`);
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // autopause.* config view
 // ---------------------------------------------------------------------------
@@ -149,6 +206,9 @@ function readAutopauseConfig(root, config) {
     if (key === 'enabled') out.enabled = raw[key] === true;
     else if (key === 'pause_instructions' && Array.isArray(raw[key])) out[key] = raw[key].filter((l) => typeof l === 'string').join('\n').trim();
     else if (key === 'pause_skill' || key === 'resume_skill') out[key] = cleanSkillName(raw[key]);
+    else if (typeof AUTOPAUSE_DEFAULTS[key] === 'boolean') { if (typeof raw[key] === 'boolean') out[key] = raw[key]; }
+    else if (typeof AUTOPAUSE_DEFAULTS[key] === 'number') { const n = Number(raw[key]); if (raw[key] !== '' && typeof raw[key] !== 'boolean' && Number.isFinite(n) && n >= 0) out[key] = n; }
+    else if (key === 'quiet_checks' && Array.isArray(raw[key])) out[key] = raw[key].filter((l) => typeof l === 'string').join(',');
     else if (typeof raw[key] === 'string') out[key] = raw[key].trim();
   }
   out.threshold_used_pct = Number.isFinite(Number(raw.threshold_used_pct)) ? Number(raw.threshold_used_pct) : undefined;
@@ -269,7 +329,247 @@ function findGsdTools() {
   return fs.existsSync(p) ? p : null;
 }
 
+// ---------------------------------------------------------------------------
+// quiet gate (is the session inactive enough to /clear?)
+// ---------------------------------------------------------------------------
+
+function safeRegExp(src, fallback) {
+  if (!src) return fallback;
+  try { return new RegExp(src); } catch (e) { return fallback; }
+}
+
+/** The quiet-gate settings from an autopause view (readAutopauseConfig). */
+function quietSettings(autopause) {
+  const a = autopause || AUTOPAUSE_DEFAULTS;
+  const wanted = String(a.quiet_checks || '').split(/[\s,]+/).filter(Boolean);
+  const checks = new Set(wanted.filter((c) => QUIET_CHECKS_ALL.includes(c)));
+  const pollEnv = Number(process.env.GSD_AUTOPAUSE_QUIET_POLL_MS); // env: test seam only
+  return {
+    enabled: a.quiet_gate !== false,
+    checks,
+    idleMs: Number(a.quiet_idle_s) * 1000,
+    humanMs: Number(a.quiet_human_s) * 1000,
+    pollMs: pollEnv > 0 ? pollEnv : Math.max(1, Number(a.quiet_poll_s)) * 1000,
+    maxWaitMs: Number(a.quiet_max_wait_min) * 60000,
+    subagentStaleMs: Number(a.quiet_subagent_stale_h) * 3600000,
+    highUsedPct: Number(a.quiet_high_used_pct) || 0,
+    childMatch: safeRegExp(a.quiet_child_match, /shell-snapshots/),
+    childIgnore: safeRegExp(a.quiet_child_ignore, null),
+  };
+}
+
+/** What the clear command should type after the resume ack ('' = nothing). */
+function resumePrompt(autopause) {
+  const a = autopause || AUTOPAUSE_DEFAULTS;
+  if (a.resume_prompt) return a.resume_prompt;
+  if (a.resume_skill) return `/${a.resume_skill}`;
+  return DEFAULT_RESUME_PROMPT;
+}
+
+const TRANSCRIPT_MAX_BYTES = 256 * 1024 * 1024;
+
+function entryMs(o) {
+  const t = Date.parse((o && o.timestamp) || '');
+  return Number.isFinite(t) ? t : null;
+}
+
+function isToolResultOnly(content) {
+  return Array.isArray(content) && content.length > 0 && content.every((c) => c && c.type === 'tool_result');
+}
+
+/**
+ * Facts from a Claude Code transcript (.jsonl), relative to `sinceMs`:
+ *   lastHumanMs     the last user entry with origin.kind == 'human'
+ *   lastPromptMs    the last user entry that starts a turn (human or not; not meta, not a tool result)
+ *   lastAssistantMs the last assistant entry
+ *   queued          enqueue − dequeue − remove of queue-operation entries (≥ 0)
+ *   humanSince      human prompts after sinceMs
+ *   toolUseSince    assistant tool_use blocks after sinceMs
+ *   promptsSince    turn-starting user entries after sinceMs
+ * null when the file cannot be read.
+ */
+function transcriptFacts(tp, sinceMs) {
+  let text;
+  try {
+    const st = fs.statSync(tp);
+    if (!st.isFile() || st.size > TRANSCRIPT_MAX_BYTES) return null;
+    text = fs.readFileSync(tp, 'utf8');
+  } catch (e) { return null; }
+  const f = { lastHumanMs: null, lastPromptMs: null, lastAssistantMs: null, queued: 0, humanSince: 0, toolUseSince: 0, promptsSince: 0 };
+  const since = Number.isFinite(sinceMs) ? sinceMs : Infinity;
+  for (const line of text.split('\n')) {
+    if (!line || line[0] !== '{') continue;
+    let o;
+    try { o = JSON.parse(line); } catch (e) { continue; }
+    const t = entryMs(o);
+    if (o.type === 'queue-operation') {
+      if (o.operation === 'enqueue') f.queued += 1;
+      else if (o.operation === 'dequeue' || o.operation === 'remove') f.queued = Math.max(0, f.queued - 1);
+      continue;
+    }
+    if (o.isSidechain) continue;
+    if (o.type === 'user' && t !== null && !o.isMeta && !isToolResultOnly(o.message && o.message.content)) {
+      const human = !!(o.origin && o.origin.kind === 'human');
+      f.lastPromptMs = t;
+      if (human) f.lastHumanMs = t;
+      if (t > since) { f.promptsSince += 1; if (human) f.humanSince += 1; }
+    } else if (o.type === 'assistant' && t !== null) {
+      f.lastAssistantMs = t;
+      if (t > since) {
+        const c = o.message && o.message.content;
+        if (Array.isArray(c)) f.toolUseSince += c.filter((b) => b && b.type === 'tool_use').length;
+      }
+    }
+  }
+  return f;
+}
+
+/** <config>/projects/<any>/<sid>.jsonl — the transcript of a session we only know by id. */
+function findTranscript(sid) {
+  if (!sid || /[\\/]/.test(sid)) return null;
+  const base = path.join(claudeHome(), 'projects');
+  let dirs = [];
+  try { dirs = fs.readdirSync(base); } catch (e) { return null; }
+  for (const d of dirs) {
+    const p = path.join(base, d, `${sid}.jsonl`);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+/** The host record <config>/sessions/<pid>.json, or null. */
+function readSessionRecord(pid) {
+  if (!pid) return null;
+  return readJson(path.join(claudeHome(), 'sessions', `${pid}.json`));
+}
+
+/** Child processes of `pid` that are tool shells (childMatch) and not ignored. null when ps fails. */
+function liveToolChildren(pid, settings) {
+  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', timeout: GIT_PROBE_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 });
+  if (r.error || r.status !== 0) return null;
+  const out = [];
+  for (const line of String(r.stdout).split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m || Number(m[2]) !== Number(pid) || Number(m[1]) === process.pid) continue;
+    const args = m[3];
+    if (!settings.childMatch.test(args)) continue;
+    if (settings.childIgnore && settings.childIgnore.test(args)) continue;
+    out.push({ pid: Number(m[1]), args: args.slice(0, 160) });
+  }
+  return out;
+}
+
+function lastAssistantText(jsonl) {
+  let text = '';
+  try {
+    const st = fs.statSync(jsonl);
+    const fd = fs.openSync(jsonl, 'r');
+    const len = Math.min(st.size, 256 * 1024);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    fs.closeSync(fd);
+    text = buf.toString('utf8');
+  } catch (e) { return ''; }
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    let o;
+    try { o = JSON.parse(lines[i]); } catch (e) { continue; }
+    if (o.type !== 'assistant') continue;
+    const c = o.message && o.message.content;
+    const t = Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n') : (typeof c === 'string' ? c : '');
+    if (t.trim()) return t.trim();
+  }
+  return '';
+}
+
+const WAITING_RE = /^(waiting\b|待ち|待って|待つ)/i;
+
+/**
+ * Subagents of the session that are still working: meta without finished:true,
+ * or finished but whose last words are "Waiting…" (its background job lives on),
+ * among those whose transcript changed within subagentStaleMs.
+ */
+function liveSubagents(tp, settings, nowMs) {
+  if (!tp) return [];
+  const dir = path.join(tp.replace(/\.jsonl$/, ''), 'subagents');
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (e) { return []; }
+  const out = [];
+  for (const n of names) {
+    if (!/^agent-.+\.meta\.json$/.test(n)) continue;
+    const meta = readJson(path.join(dir, n)) || {};
+    const jl = path.join(dir, n.replace(/\.meta\.json$/, '.jsonl'));
+    let mt = 0;
+    try { mt = fs.statSync(jl).mtimeMs; } catch (e) { mt = 0; }
+    if (!(nowMs - mt < settings.subagentStaleMs)) continue;
+    const id = n.slice('agent-'.length, -'.meta.json'.length);
+    if (meta.finished !== true) { out.push(`${id} (running)`); continue; }
+    if (WAITING_RE.test(lastAssistantText(jl))) out.push(`${id} (finished with "Waiting…")`);
+  }
+  return out;
+}
+
+/**
+ * Is the session quiet enough to /clear? `sinceMs` is when the pause was found
+ * done: activity after it means the conversation moved on (progressed → the
+ * pause must be redone, never cleared). Returns
+ *   { quiet, progressed, reasons: [..], facts: {..} }.
+ */
+function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date.now() }) {
+  const s = settings;
+  const reasons = [];
+  const facts = {};
+  const on = (c) => s.checks.has(c);
+  const tf = transcriptPath ? transcriptFacts(transcriptPath, sinceMs) : null;
+  if ((on('human') || on('queue') || on('progress')) && !tf) reasons.push(`transcript unreadable (${transcriptPath || 'no path'})`);
+  let progressed = false;
+  if (tf) {
+    facts.last_human = tf.lastHumanMs ? new Date(tf.lastHumanMs).toISOString() : null;
+    facts.queued = tf.queued;
+    facts.tool_use_since = tf.toolUseSince;
+    facts.human_since = tf.humanSince;
+    if (on('progress') && (tf.toolUseSince > 0 || tf.humanSince > 0)) {
+      progressed = true;
+      reasons.push(`conversation progressed after the pause was done (${tf.humanSince} human prompt(s), ${tf.toolUseSince} tool call(s))`);
+    }
+    if (on('queue') && tf.queued > 0) reasons.push(`${tf.queued} queued message(s)`);
+    if (on('human') && tf.lastHumanMs !== null) {
+      // The reply to the human's last input may still be being read: when the
+      // last turn was that reply, count from its end too.
+      const lastTurnIsReply = !(tf.lastPromptMs > tf.lastHumanMs);
+      const ref = lastTurnIsReply ? Math.max(tf.lastHumanMs, tf.lastAssistantMs || 0) : tf.lastHumanMs;
+      if (nowMs - ref < s.humanMs) reasons.push(`${Math.round((nowMs - ref) / 1000)} s since the human's last input${lastTurnIsReply ? ' or its reply' : ''} < ${s.humanMs / 1000} s`);
+    }
+  }
+  if (on('status')) {
+    const rec = readSessionRecord(pid);
+    if (!rec) reasons.push(`no sessions/${pid}.json`);
+    else if (rec.sessionId !== sid) reasons.push('session id changed (already cleared?)');
+    else {
+      const upd = Number(rec.statusUpdatedAt) || 0;
+      facts.status = rec.status;
+      facts.status_for_s = upd ? Math.round((nowMs - upd) / 1000) : null;
+      if (rec.status !== 'idle' && rec.status !== 'shell') reasons.push(`status ${rec.status}`);
+      else if (upd && nowMs - upd < s.idleMs) reasons.push(`idle ${Math.round((nowMs - upd) / 1000)} s < ${s.idleMs / 1000} s`);
+    }
+  }
+  if (on('children')) {
+    const kids = liveToolChildren(pid, s);
+    facts.children = kids ? kids.map((k) => k.pid) : null;
+    if (kids === null) reasons.push('ps failed (children unknown)');
+    else if (kids.length) reasons.push(`${kids.length} background shell(s) of the session alive (${kids.map((k) => k.pid).join(',')})`);
+  }
+  if (on('subagents')) {
+    const live = liveSubagents(transcriptPath, s, nowMs);
+    facts.subagents = live;
+    if (live.length) reasons.push(`subagent(s) not done: ${live.join(', ')}`);
+  }
+  return { quiet: reasons.length === 0, progressed, reasons, facts };
+}
+
 module.exports = {
+  DEFAULT_RESUME_PROMPT, QUIET_CHECKS_ALL, resolveProjectRoot, hasProjectConfig, logDisabledOnce,
+  quietSettings, resumePrompt, transcriptFacts, findTranscript, readSessionRecord, liveToolChildren, liveSubagents, assessQuiet,
   DEFAULT_PENDING_FILE, DEFAULT_THRESHOLD_USED_PCT, DEFAULT_PAUSE_SKILL, HANDOFF_LATEST_RE, AUTOPAUSE_DEFAULTS, cleanSkillName,
   readJson, writeJsonAtomic, sid8, toPosix, claudeHome, makeLogger, sleepMs, readStdinJson, readProjectConfig,
   readAutopauseConfig, resolveThreshold, resolvePendingPath, stateDir, statePathFor,

@@ -95,6 +95,7 @@ describe('end to end', () => {
   function run(hook, dir, cfg, input, args = []) {
     const env = { ...process.env, CLAUDE_CONFIG_DIR: cfg };
     delete env.CLAUDE_CODE_SESSION_ID;
+    delete env.CLAUDE_PROJECT_DIR; // the hooks prefer it over cwd
     const r = runHook(hook, args, { input: JSON.stringify({ cwd: dir, ...input }), env, timeoutMs: HOOK_TIMEOUT_MS, cwd: dir });
     let json = null;
     try { json = JSON.parse(r.stdout); } catch { json = null; }
@@ -140,7 +141,7 @@ describe('end to end', () => {
       if (!fs.existsSync(${JSON.stringify(flag)})) { console.log('not yet'); process.exit(1); }
       console.log(JSON.stringify({ role_id: 'impl-1', role: 'implementer', note: 'entry file committed' }));`);
     const clear = script(tools, 'clear.js', `require('fs').writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ role: process.env.GSD_CLEAR_ROLE, role_id: process.env.GSD_CLEAR_ROLE_ID, json: process.env.GSD_CLEAR_HANDOFF_JSON, md: process.env.GSD_CLEAR_HANDOFF_MD, sid: process.env.GSD_CLEAR_SESSION_ID, pid: process.env.GSD_CLEAR_CLAUDE_PID }))`);
-    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, done_command: done, clear_command: clear, pause_skill: 'kagefumi-pause' } }));
+    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, quiet_gate: false, done_command: done, clear_command: clear, pause_skill: 'kagefumi-pause' } }));
     const ctx = writeCtx('OWNSID', 90);
     t.after(() => { try { fs.unlinkSync(ctx); } catch { /* gone */ } });
 

@@ -51,6 +51,26 @@
 //       (`/gsd-pause-work --keep-session`). Both are no-ops with a message
 //       when autopause.enabled is false.
 //
+//   (d) QUIET GATE (autopause.quiet_gate, default on): (b) does not type /clear
+//       the moment the pause is done. It spawns this hook again as a detached
+//       waiter (`--await-quiet <job>`), records `clear-deferred` (with the
+//       reason) and the waiter re-assesses every autopause.quiet_poll_s until
+//       the session is quiet (assessQuiet in lib/autopause-shared.js: host
+//       status idle ≥ quiet_idle_s, no live tool shell under the Claude pid, no
+//       unfinished subagent, quiet_human_s since the human's last input — and
+//       its reply when that was the last turn —, nothing queued), then spawns
+//       autopause.clear_command. A Stop does not have to come for this. If the
+//       conversation moves on meanwhile (a human prompt or a tool call after
+//       the pause was done) the pause is void: `repause-needed`, and the next
+//       Stop blocks with "run the pause again". After quiet_max_wait_min the
+//       waiter gives up without clearing (`clear-abandoned`, notify_command).
+//       quiet_high_used_pct > 0: one notification while deferred above it.
+//
+// root: CLAUDE_PROJECT_DIR, else the nearest ancestor of the hook's cwd with
+// .planning/config.json (a session that `cd .planning` keeps working); a
+// project whose config has autopause off logs one line per session to
+// <config>/logs/gsd-autopause.log.
+//
 // stop_hook_active == true is the Stop that follows our own block; blocking
 // again there would loop, so (a) is skipped — (b) still runs (the Stop after
 // a completed pause is exactly that one).
@@ -75,6 +95,7 @@ const {
   DEFAULT_THRESHOLD_USED_PCT, DEFAULT_PAUSE_SKILL, HANDOFF_LATEST_RE,
   readJson, writeJsonAtomic, sid8, toPosix, claudeHome, makeLogger, sleepMs, readStdinJson, readProjectConfig,
   readAutopauseConfig, resolveThreshold, stateDir, statePathFor, findLatestContinueHere, commitDocsEnabled, trackedAndClean,
+  resolveProjectRoot, logDisabledOnce, quietSettings, assessQuiet, resumePrompt,
 } = require('./lib/autopause-shared.js');
 
 const ON_CRASH = HOOK_ON_CRASH.ALLOW;
@@ -90,6 +111,11 @@ const SETTLE_MS = (Number(process.env.GSD_AUTOPAUSE_SETTLE_MS) > 0) ? Number(pro
 // reported once through autopause.notify_command (the TTL stays 30 min).
 const STALL_NOTIFY_MS = 10 * 60 * 1000;
 const NOTIFY_TIMEOUT_MS = 20000;
+
+function pidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
+}
 
 // ---------------------------------------------------------------------------
 // pure pieces (exported for tests)
@@ -283,6 +309,16 @@ function handoffFor(root, sid, log) {
   return h;
 }
 
+/** Run autopause.notify_command with one message (logged either way). */
+function notify(root, autopause, sid, msg, log) {
+  if (!autopause.notify_command) { log(`${sid8(sid)} (no autopause.notify_command) ${msg}`); return; }
+  const r = spawnSync(`${autopause.notify_command} "${msg.replace(/"/g, "'")}"`, {
+    cwd: root, shell: true, encoding: 'utf8', timeout: NOTIFY_TIMEOUT_MS,
+    env: Object.assign({}, process.env, { GSD_PAUSE_MESSAGE: msg, GSD_PAUSE_SESSION_ID: sid }),
+  });
+  log(`${sid8(sid)} notified via autopause.notify_command (rc=${r.status}): ${msg}`);
+}
+
 /** Report, once, a requested pause that has produced no complete handoff after STALL_NOTIFY_MS. */
 function notifyStall(root, autopause, sid, state, sp, log) {
   if (!state || state.phase !== 'pause-requested' || state.notified_at) return;
@@ -336,15 +372,39 @@ function runDoneCommand(ctx, session) {
   return { file: '(done_command)', rel: '', role_id: roleId, json: { role }, mdPath: null, complete: true };
 }
 
-/** (b): hand the written handoff to autopause.clear_command, detached. Terminates. */
+/**
+ * (b)/(d): the pause is done. With the quiet gate on (and a clear_command to
+ * run) defer to the detached waiter; otherwise clear now. Terminates.
+ */
 function spawnClear(ctx, handoff, session, floorMs) {
-  const { root, sid, config, autopause, state, sp, dir, log } = ctx;
-  const clearCmd = autopause.clear_command;
-  if (!clearCmd) {
-    writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-spawned', spawned_at: new Date().toISOString(), child_pid: null, note: 'no autopause.clear_command' }));
-    log(`${sid8(sid)} handoff written (${handoff.file}); set autopause.clear_command to automate /clear — falling back to manual /clear → /gsd-resume-work`);
-    allow(undefined);
-  }
+  const q = quietSettings(ctx.autopause);
+  if (q.enabled && ctx.autopause.clear_command) deferClear(ctx, handoff, session, floorMs);
+  spawnClearNow(ctx, handoff, session, floorMs);
+}
+
+/** Write the waiter's job, spawn `--await-quiet` detached, record clear-deferred. Terminates. */
+function deferClear(ctx, handoff, session, floorMs) {
+  const { root, sid, state, sp, dir, log, transcriptPath } = ctx;
+  const nowIso = new Date().toISOString();
+  const job = {
+    version: 1, root, sid, since: nowIso, transcript_path: transcriptPath || '',
+    claude_pid: session ? session.pid : null,
+    floor_ms: floorMs, requested_at: state.requested_at || null,
+    handoff: { file: handoff.file, rel: handoff.rel, role_id: handoff.role_id, role: typeof handoff.json.role === 'string' ? handoff.json.role : '', mdPath: handoff.mdPath || null },
+  };
+  const jobPath = path.join(dir, `await.${String(sid).replace(/[^A-Za-z0-9._-]+/g, '_')}.json`);
+  writeJsonAtomic(jobPath, job);
+  const child = spawn(process.execPath, [__filename, '--await-quiet', jobPath], { cwd: root, detached: true, stdio: 'ignore', windowsHide: true, env: process.env });
+  child.unref();
+  writeJsonAtomic(sp, Object.assign({}, state, {
+    phase: 'clear-deferred', deferred_at: nowIso, spawned_at: nowIso, await_pid: child.pid || null, reason: 'waiting for the first quiet check',
+  }));
+  log(`${sid8(sid)} pause done (${handoff.file}${state.requested_at ? `, requested ${state.requested_at}` : ''}) → clear deferred to the quiet gate (waiter pid=${child.pid}, transcript ${transcriptPath ? 'known' : 'UNKNOWN'})`);
+  allow(undefined);
+}
+
+/** Spawn autopause.clear_command detached (the env contract) and return its pid. */
+function launchClearCommand(root, autopause, sid, handoff, session, dir) {
   const md = handoff.mdPath;
   const env = Object.assign({}, process.env, {
     GSD_CLEAR_SESSION_ID: sid,
@@ -355,12 +415,101 @@ function spawnClear(ctx, handoff, session, floorMs) {
     GSD_CLEAR_HANDOFF_JSON: handoff.rel,
     GSD_CLEAR_HANDOFF_MD: md ? toPosix(path.relative(root, md)) : '',
     GSD_CLEAR_STATE_DIR: toPosix(path.relative(root, dir)),
+    GSD_CLEAR_PROJECT_DIR: root,
+    GSD_CLEAR_RESUME_PROMPT: resumePrompt(autopause),
   });
-  const child = spawn(clearCmd, { cwd: root, shell: true, detached: true, stdio: 'ignore', windowsHide: true, env });
+  const child = spawn(autopause.clear_command, { cwd: root, shell: true, detached: true, stdio: 'ignore', windowsHide: true, env });
   child.unref();
-  writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-spawned', spawned_at: new Date().toISOString(), child_pid: child.pid || null }));
-  log(`${sid8(sid)} pause done (${handoff.file}, ${floorMs === null ? 'requested-pause rule' : `newer than session floor ${new Date(floorMs).toISOString()}`}${state.requested_at ? `, requested ${state.requested_at}` : ', not requested'}, committed: ${handoff.rel ? gitState(root, handoff.rel, config) : 'n/a (done_command)'}) → spawned autopause.clear_command pid=${child.pid}${session ? '' : ' (no sessions/<pid>.json — GSD_CLEAR_CLAUDE_PID empty)'}`);
+  return child.pid || null;
+}
+
+/** (b) without the gate: hand the written handoff to autopause.clear_command, detached. Terminates. */
+function spawnClearNow(ctx, handoff, session, floorMs) {
+  const { root, sid, config, autopause, state, sp, dir, log } = ctx;
+  const clearCmd = autopause.clear_command;
+  if (!clearCmd) {
+    writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-spawned', spawned_at: new Date().toISOString(), child_pid: null, note: 'no autopause.clear_command' }));
+    log(`${sid8(sid)} handoff written (${handoff.file}); set autopause.clear_command to automate /clear — falling back to manual /clear → /gsd-resume-work`);
+    allow(undefined);
+  }
+  const childPid = launchClearCommand(root, autopause, sid, handoff, session, dir);
+  writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-spawned', spawned_at: new Date().toISOString(), child_pid: childPid }));
+  log(`${sid8(sid)} pause done (${handoff.file}, ${floorMs === null ? 'requested-pause rule' : `newer than session floor ${new Date(floorMs).toISOString()}`}${state.requested_at ? `, requested ${state.requested_at}` : ', not requested'}, committed: ${handoff.rel ? gitState(root, handoff.rel, config) : 'n/a (done_command)'}) → spawned autopause.clear_command pid=${childPid}${session ? '' : ' (no sessions/<pid>.json — GSD_CLEAR_CLAUDE_PID empty)'}`);
   allow(undefined);
+}
+
+/** The block reason when a done pause went void because the conversation moved on. */
+function repauseReason(autopause, why) {
+  const skill = autopause.pause_skill || DEFAULT_PAUSE_SKILL;
+  return `[gsd-pause-hook] The pause written earlier is void: ${why}. `
+    + `Before ending this turn run the \`${skill}\` skill again so the handoff covers what happened since; `
+    + 'do not ask the user anything. When it is done and the session is quiet it is cleared automatically.';
+}
+
+/**
+ * (d) the detached waiter: `--await-quiet <job>`. Polls assessQuiet until the
+ * session is quiet (→ clear_command), the conversation moves on (→
+ * repause-needed), the state is no longer ours, or quiet_max_wait_min passes.
+ */
+function awaitQuiet(jobPath) {
+  const job = readJson(jobPath);
+  if (!job || !job.root || !job.sid) return;
+  const root = job.root;
+  const sid = job.sid;
+  const config = readProjectConfig(root);
+  const autopause = readAutopauseConfig(root, config);
+  const dir = stateDir(root, config);
+  const sp = statePathFor(root, config, sid);
+  const log = makeLogger(path.join(dir, 'gsd-pause-hook.log'));
+  const q = quietSettings(autopause);
+  const sinceMs = Date.parse(job.since);
+  const deadline = sinceMs + q.maxWaitMs;
+  let lastReason = '';
+  let highNotified = false;
+  for (;;) {
+    const state = readJson(sp) || {};
+    if (state.phase !== 'clear-deferred' || state.await_pid !== process.pid) {
+      log(`${sid8(sid)} quiet waiter ${process.pid}: state is ${state.phase || 'gone'} (waiter ${state.await_pid || '-'}) — not mine any more, exit`);
+      return;
+    }
+    const session = findSession(sid);
+    const pid = (session && session.pid) || job.claude_pid;
+    const a = assessQuiet({ sid, pid, transcriptPath: job.transcript_path, sinceMs, settings: q });
+    const factLine = JSON.stringify(a.facts);
+    if (a.progressed) {
+      writeJsonAtomic(sp, Object.assign({}, state, { phase: 'repause-needed', reason: a.reasons[0], repause_at: new Date().toISOString(), await_pid: null }));
+      log(`${sid8(sid)} quiet gate: ${a.reasons[0]} → repause-needed (the next Stop asks for the pause again) ${factLine}`);
+      return;
+    }
+    if (a.quiet) {
+      if (!autopause.enabled) { log(`${sid8(sid)} quiet gate: autopause disabled meanwhile — not clearing`); writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-abandoned', reason: 'autopause disabled' })); return; }
+      const h = job.handoff || {};
+      const handoff = { file: h.file || '(done_command)', rel: h.rel || '', role_id: h.role_id || '', json: { role: h.role || '' }, mdPath: h.mdPath || null };
+      const childPid = launchClearCommand(root, autopause, sid, handoff, session, dir);
+      writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-spawned', spawned_at: new Date().toISOString(), child_pid: childPid, await_pid: null, reason: null }));
+      log(`${sid8(sid)} quiet gate passed after ${Math.round((Date.now() - sinceMs) / 1000)} s ${factLine} → spawned autopause.clear_command pid=${childPid}`);
+      return;
+    }
+    const reason = a.reasons.join('; ');
+    if (reason !== lastReason) {
+      writeJsonAtomic(sp, Object.assign({}, state, { reason, checked_at: new Date().toISOString() }));
+      log(`${sid8(sid)} clear-deferred: ${reason} ${factLine}`);
+      lastReason = reason;
+    }
+    if (q.highUsedPct > 0 && !highNotified) {
+      const used = readUsedPct(sid);
+      if (used !== null && used >= q.highUsedPct) {
+        highNotified = true;
+        notify(root, autopause, sid, `⏸ autopause [${sid8(sid)}]: context ${used}% ≥ ${q.highUsedPct}% while the clear waits for quiet (${reason}) — waiting for your instruction`, log);
+      }
+    }
+    if (Date.now() > deadline) {
+      writeJsonAtomic(sp, Object.assign({}, state, { phase: 'clear-abandoned', reason, abandoned_at: new Date().toISOString(), await_pid: null }));
+      notify(root, autopause, sid, `⏸ autopause [${sid8(sid)}]: not cleared — the session did not become quiet within ${Math.round(q.maxWaitMs / 60000)} min (${reason})`, log);
+      return;
+    }
+    sleepMs(q.pollMs);
+  }
 }
 
 /** (a): ask the session to pause now — unless autopause.guard_command says "not now". Terminates. */
@@ -428,23 +577,59 @@ function requestNow(root, keepSession) {
 
 function main() {
   const argv = process.argv.slice(2);
+  if (argv.includes('--await-quiet')) {
+    awaitQuiet(argv[argv.indexOf('--await-quiet') + 1]);
+    return;
+  }
   if (argv.includes('--request-now') || argv.includes('--keep-session')) {
-    requestNow(process.cwd(), argv.includes('--keep-session'));
+    requestNow(resolveProjectRoot(process.cwd()).root, argv.includes('--keep-session'));
     return;
   }
   const input = readStdinJson();
-  const root = input.cwd || process.cwd();
+  const cwd = input.cwd || process.cwd();
+  const resolved = resolveProjectRoot(cwd);
+  const root = resolved.root;
   const sid = input.session_id || process.env.CLAUDE_CODE_SESSION_ID || '';
   if (!sid) allow(undefined);
   const config = readProjectConfig(root);
   const autopause = readAutopauseConfig(root, config);
-  // Capability gate: off → nothing at all (no state, no log, no decision).
-  if (!autopause.enabled) allow(undefined);
+  // Capability gate: off → no state, no project log, no decision (one line in <config>/logs per session).
+  if (!autopause.enabled) { logDisabledOnce('gsd-pause-hook', sid, cwd, resolved, 'autopause.enabled is not true'); allow(undefined); }
   const dir = stateDir(root, config);
   const log = makeLogger(path.join(dir, 'gsd-pause-hook.log'));
   const sp = statePathFor(root, config, sid);
   const state = readJson(sp) || {};
-  const ctx = { root, sid, config, autopause, state, sp, dir, log };
+  const transcriptPath = typeof input.transcript_path === 'string' ? input.transcript_path : '';
+  const ctx = { root, sid, config, autopause, state, sp, dir, log, transcriptPath };
+  const stopHookActive = input.stop_hook_active === true;
+
+  // (d) a clear waiting for quiet: the waiter owns it. Re-check "did the conversation move on" here too,
+  // so a turn that ends before the waiter's next poll still voids the pause.
+  if (state.phase === 'clear-deferred') {
+    const q = quietSettings(autopause);
+    const deferredAt = Date.parse(state.deferred_at || '');
+    if (pidAlive(state.await_pid) && Number.isFinite(deferredAt) && Date.now() - deferredAt < q.maxWaitMs + 2 * q.pollMs) {
+      const a = q.checks.has('progress')
+        ? assessQuiet({ sid, pid: null, transcriptPath, sinceMs: deferredAt, settings: Object.assign({}, q, { checks: new Set(['progress']) }) })
+        : { progressed: false };
+      if (!a.progressed) { log(`${sid8(sid)} no-op: clear deferred (waiter ${state.await_pid}: ${state.reason || '-'})`); allow(undefined); }
+      Object.assign(state, { phase: 'repause-needed', reason: a.reasons[0], repause_at: new Date().toISOString(), await_pid: null });
+      writeJsonAtomic(sp, state);
+      log(`${sid8(sid)} Stop: ${a.reasons[0]} → repause-needed`);
+    } else {
+      log(`${sid8(sid)} clear-deferred but the waiter ${state.await_pid} is gone — treating the pause as not cleared`);
+      Object.assign(state, { phase: 'clear-abandoned', await_pid: null });
+      writeJsonAtomic(sp, state);
+    }
+  }
+  // The pause went void (the conversation moved on while the clear waited): ask for it again.
+  if (state.phase === 'repause-needed') {
+    if (stopHookActive) { log(`${sid8(sid)} no-op: repause-needed but stop_hook_active`); allow(undefined); }
+    const why = state.reason || 'the conversation moved on after the pause';
+    writeJsonAtomic(sp, { phase: 'pause-requested', requested_at: new Date().toISOString(), repause: true, spawned_at: state.spawned_at || null, used: readUsedPct(sid), threshold: null });
+    log(`${sid8(sid)} repause requested: ${why}`);
+    allow({ decision: 'block', reason: repauseReason(autopause, why) });
+  }
 
   const doneCmd = autopause.done_command;
   // With done_command the project, not a HANDOFF.latest.<role>.json, says when the pause is done.
@@ -458,7 +643,7 @@ function main() {
     const done = runDoneCommand(ctx, doneSession);
     if (done) spawnClear(ctx, done, doneSession, null);
   }
-  const verdict = decide({ stopHookActive: input.stop_hook_active === true, state, handoff, used, threshold, nowMs: Date.now(), floorMs });
+  const verdict = decide({ stopHookActive, state, handoff, used, threshold, nowMs: Date.now(), floorMs });
 
   if (verdict.kind === 'spawn-clear') spawnClear(ctx, handoff, session, floorMs);
   if (verdict.kind === 'request') requestPause(ctx, verdict, handoff);
@@ -482,6 +667,6 @@ if (require.main === module) {
 module.exports = {
   REQUEST_TTL_MS, HANDOFF_SLACK_MS, DEFAULT_THRESHOLD_USED_PCT,
   SETTLE_MS, STALL_NOTIFY_MS,
-  resolveThreshold, stateDir, statePathFor, isRequested, isHandoffForRequest, isHandoffToClear, sessionFloorMs, decide, blockReason,
+  resolveThreshold, stateDir, statePathFor, isRequested, repauseReason, isHandoffForRequest, isHandoffToClear, sessionFloorMs, decide, blockReason,
   assessHandoff, gitState,
 };

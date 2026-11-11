@@ -167,9 +167,63 @@ Guard env: `GSD_PAUSE_SESSION_ID`, `GSD_PAUSE_CLAUDE_PID`, `GSD_PAUSE_USED_PCT`.
 Clear env: `GSD_CLEAR_SESSION_ID` (old id), `GSD_CLEAR_CLAUDE_PID`, `GSD_CLEAR_SESSION_NAME`
 (the session's optional display name from `<CLAUDE_CONFIG_DIR>/sessions/<pid>.json`, empty when never set), `GSD_CLEAR_ROLE`, `GSD_CLEAR_ROLE_ID`,
 `GSD_CLEAR_HANDOFF_JSON`, `GSD_CLEAR_HANDOFF_MD`, `GSD_CLEAR_STATE_DIR` (project-relative
-POSIX). The clear command is expected to type `/clear` into the session and to
-write the pending record described above, so `gsd-resume-hook.js` can finish
-the cycle.
+POSIX), `GSD_CLEAR_PROJECT_DIR` (absolute) and `GSD_CLEAR_RESUME_PROMPT`. The clear command is
+expected to type `/clear` into the session and to write the pending record described above, so
+`gsd-resume-hook.js` can finish the cycle — and then to type the resume prompt (below).
+
+### Project root
+
+Both hooks act on `CLAUDE_PROJECT_DIR` when it holds `.planning/config.json`, else on the
+nearest ancestor of the hook's `cwd` (cwd included) that does, else on `cwd`. The hook's `cwd` is
+the session's current directory: a session that ran `cd .planning` used to read
+`.planning/.planning/config.json`, find autopause off and skip every Stop silently. A project
+whose config exists but has `autopause.enabled` not true gets one line per session (hook, session,
+root and how it was found, cwd, config path) in `<CLAUDE_CONFIG_DIR>/logs/gsd-autopause.log` —
+never in the project.
+
+### Quiet gate
+
+A pause being *done* does not make the session *inactive*: the turn that wrote it may have
+background shells, subagents still working, queued messages, or a user who just typed. With
+`autopause.quiet_gate` (default **on**) and a `clear_command`, (b) does not spawn the clear
+command; it records `clear-deferred` and spawns a detached waiter
+(`gsd-pause-hook.js --await-quiet <state dir>/await.<sid>.json`). The waiter re-assesses every
+`quiet_poll_s` (60) — no Stop is needed — until every enabled check in `quiet_checks` passes:
+
+| check | quiet when |
+|---|---|
+| `status` | `<config>/sessions/<pid>.json` still has our session id, status `idle`/`shell`, unchanged for ≥ `quiet_idle_s` (60) |
+| `children` | no child of the Claude pid whose command line matches `quiet_child_match` (default `shell-snapshots` — the Bash tool's shells, background ones included; resident MCP servers do not match) and not `quiet_child_ignore` |
+| `subagents` | no `<transcript>/subagents/agent-*.meta.json` without `finished: true`, and none finished with last words "Waiting…" (its background job lives on), among those changed within `quiet_subagent_stale_h` (6) |
+| `human` | ≥ `quiet_human_s` (300) since the last human prompt (`origin.kind == "human"`) — counted from the end of its reply when that reply is the last turn |
+| `queue` | no queued message (transcript `queue-operation` enqueue − dequeue − remove) |
+| `progress` | no human prompt and no tool call in the transcript after the pause was found done |
+
+Then it spawns `clear_command` (`clear-spawned`, the facts it saw are logged). While waiting,
+`state.reason` and the log say why (one line per change). Outcomes besides the clear:
+
+- **The conversation moved on** (`progress` fails — also checked at every Stop while deferred,
+  so a turn that ends before the next poll counts): the pause is void → `repause-needed`; the
+  next Stop (not `stop_hook_active`) re-arms `pause-requested` with a fresh `requested_at`
+  (`repause: true`, so a done_command's old mark no longer counts and a handoff must be newer
+  than the deferral) and blocks with "run the pause again".
+- **Never quiet** within `quiet_max_wait_min` (120; the 30-min request TTL covers request → done
+  only): `clear-abandoned`, one `notify_command` message, nothing typed.
+- `quiet_high_used_pct` > 0: one `notify_command` message while deferred at or above it.
+- A deferred state whose waiter died is treated as `clear-abandoned` at the next Stop.
+
+`quiet_gate: false` restores the immediate spawn.
+
+### Resume prompt
+
+The resume hook cannot start a turn: after `/clear` the fresh session sits idle with the injected
+context until something is typed. `GSD_CLEAR_RESUME_PROMPT` is what the clear command should
+type after the ack: `autopause.resume_prompt`, else `/<resume_skill>`, else a generic "resume from
+the injected handoff" line. The clear command waits for the NEW session (`resumed.json`
+`new_sid`) to be idle, types the prompt only when the new transcript has no human prompt yet
+(never twice — the user may have typed first), confirms the turn started (status not idle, or a
+prompt in the transcript), retries a bounded number of times and reports a failure through
+`notify_command`. `docs/examples/autopause-tmux-clear.js` does this.
 
 ## Project-owned pause and resume
 

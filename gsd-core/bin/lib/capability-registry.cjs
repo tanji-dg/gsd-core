@@ -473,7 +473,7 @@ const capabilities = {
     "role": "feature",
     "version": "1.14.0",
     "title": "Unattended pause → /clear → resume",
-    "description": "Default-off capability that lets a long-running session pause itself at a context threshold, be cleared, and resume in a fresh session without a human in the loop — for sessions that share one .planning/ under a role. Two host hooks carry it (hooks/gsd-pause-hook.js on Stop, hooks/gsd-resume-hook.js on SessionStart(clear); both no-op unless autopause.enabled). The pause hook asks the session to run /gsd-pause-work at autopause.threshold_used_pct (answering Stop with decision:block) and, once the requested handoff is committed, spawns autopause.clear_command detached. The resume hook, on a pending record addressed to its own Claude Code process, claims the role-keyed handoff, runs autopause.claim_command, `state session-resume`, commits only the two .latest deletions, and injects the handoff + a STATE.md excerpt (+ autopause.context_command output). Everything environment-specific — how /clear is typed into the session, per-session registration, notifications — is a *_command extension point; GSD ships none of it.",
+    "description": "Default-off capability that lets a long-running session pause itself at a context threshold, be cleared, and resume in a fresh session without a human in the loop — for sessions that share one .planning/ under a role. Two host hooks carry it (hooks/gsd-pause-hook.js on Stop, hooks/gsd-resume-hook.js on SessionStart(clear); both no-op unless autopause.enabled). The pause hook asks the session to run /gsd-pause-work at autopause.threshold_used_pct (answering Stop with decision:block) and, once the requested handoff is committed and the session is quiet (the quiet gate), spawns autopause.clear_command detached; the clear command types the resume prompt after the ack. The resume hook, on a pending record addressed to its own Claude Code process, claims the role-keyed handoff, runs autopause.claim_command, `state session-resume`, commits only the two .latest deletions, and injects the handoff + a STATE.md excerpt (+ autopause.context_command output). Everything environment-specific — how /clear is typed into the session, per-session registration, notifications — is a *_command extension point; GSD ships none of it.",
     "tier": "full",
     "requires": [],
     "engines": {
@@ -558,6 +558,61 @@ const capabilities = {
         "type": "string",
         "default": "",
         "description": "Shell command /gsd-pause-work's notify step runs — only when the pause ends with something the user must act on — and the pause hook runs once when a requested pause has produced no complete handoff after 10 min. The one-line message is appended as the last argument and exported as GSD_PAUSE_MESSAGE (the hook also sets GSD_PAUSE_SESSION_ID). Empty: no notification."
+      },
+      "autopause.resume_prompt": {
+        "type": "string",
+        "default": "",
+        "description": "What autopause.clear_command types into the fresh session after the resume ack (the resume hook cannot start a turn). Exported as GSD_CLEAR_RESUME_PROMPT. Empty = `/<resume_skill>` when resume_skill is set, else a generic \"resume from the injected handoff\" line."
+      },
+      "autopause.quiet_gate": {
+        "type": "boolean",
+        "default": true,
+        "description": "Quiet gate: once the pause is done, do not spawn clear_command at once — a detached waiter (`gsd-pause-hook.js --await-quiet`) spawns it only when the session is inactive (autopause.quiet_checks). Activity after the pause voids it (repause-needed → the next Stop asks for the pause again); after quiet_max_wait_min it gives up without clearing (notify_command). false = the immediate spawn."
+      },
+      "autopause.quiet_checks": {
+        "type": "string",
+        "default": "status,children,subagents,human,queue,progress",
+        "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done)."
+      },
+      "autopause.quiet_idle_s": {
+        "type": "number",
+        "default": 60,
+        "description": "Quiet gate: seconds the host status must have been idle."
+      },
+      "autopause.quiet_human_s": {
+        "type": "number",
+        "default": 300,
+        "description": "Quiet gate: seconds since the human's last prompt (or the end of its reply when that is the last turn)."
+      },
+      "autopause.quiet_poll_s": {
+        "type": "number",
+        "default": 60,
+        "description": "Quiet gate: seconds between the waiter's checks."
+      },
+      "autopause.quiet_max_wait_min": {
+        "type": "number",
+        "default": 120,
+        "description": "Quiet gate: minutes after which the waiter gives up without clearing (clear-abandoned, notify_command). Separate from the 30-min request TTL."
+      },
+      "autopause.quiet_subagent_stale_h": {
+        "type": "number",
+        "default": 6,
+        "description": "Quiet gate: an unfinished subagent whose transcript has not changed for this many hours is not counted (a crashed one must not block forever)."
+      },
+      "autopause.quiet_high_used_pct": {
+        "type": "number",
+        "default": 0,
+        "description": "Quiet gate: when > 0, one notify_command message while the clear is deferred at or above this context used%."
+      },
+      "autopause.quiet_child_match": {
+        "type": "string",
+        "default": "shell-snapshots",
+        "description": "Quiet gate: regular expression a child process of the Claude pid must match to count as a live tool shell (Claude Code's Bash tool sources shell-snapshots)."
+      },
+      "autopause.quiet_child_ignore": {
+        "type": "string",
+        "default": "",
+        "description": "Quiet gate: regular expression of child command lines NOT to count (a project's resident watchers)."
       }
     },
     "hooks": [],
@@ -5204,6 +5259,17 @@ const configKeys = {
   "autopause.resume_skill": "autopause",
   "autopause.resume_command": "autopause",
   "autopause.notify_command": "autopause",
+  "autopause.resume_prompt": "autopause",
+  "autopause.quiet_gate": "autopause",
+  "autopause.quiet_checks": "autopause",
+  "autopause.quiet_idle_s": "autopause",
+  "autopause.quiet_human_s": "autopause",
+  "autopause.quiet_poll_s": "autopause",
+  "autopause.quiet_max_wait_min": "autopause",
+  "autopause.quiet_subagent_stale_h": "autopause",
+  "autopause.quiet_high_used_pct": "autopause",
+  "autopause.quiet_child_match": "autopause",
+  "autopause.quiet_child_ignore": "autopause",
   "workflow.windows_enforce": "broken-windows",
   "review.models.claude": "claude",
   "review.max_prompt_tokens_per_reviewer.claude": "claude",
@@ -5417,6 +5483,72 @@ const configSchema = {
     "type": "string",
     "default": "",
     "description": "Shell command /gsd-pause-work's notify step runs — only when the pause ends with something the user must act on — and the pause hook runs once when a requested pause has produced no complete handoff after 10 min. The one-line message is appended as the last argument and exported as GSD_PAUSE_MESSAGE (the hook also sets GSD_PAUSE_SESSION_ID). Empty: no notification."
+  },
+  "autopause.resume_prompt": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "",
+    "description": "What autopause.clear_command types into the fresh session after the resume ack (the resume hook cannot start a turn). Exported as GSD_CLEAR_RESUME_PROMPT. Empty = `/<resume_skill>` when resume_skill is set, else a generic \"resume from the injected handoff\" line."
+  },
+  "autopause.quiet_gate": {
+    "owner": "autopause",
+    "type": "boolean",
+    "default": true,
+    "description": "Quiet gate: once the pause is done, do not spawn clear_command at once — a detached waiter (`gsd-pause-hook.js --await-quiet`) spawns it only when the session is inactive (autopause.quiet_checks). Activity after the pause voids it (repause-needed → the next Stop asks for the pause again); after quiet_max_wait_min it gives up without clearing (notify_command). false = the immediate spawn."
+  },
+  "autopause.quiet_checks": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "status,children,subagents,human,queue,progress",
+    "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done)."
+  },
+  "autopause.quiet_idle_s": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 60,
+    "description": "Quiet gate: seconds the host status must have been idle."
+  },
+  "autopause.quiet_human_s": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 300,
+    "description": "Quiet gate: seconds since the human's last prompt (or the end of its reply when that is the last turn)."
+  },
+  "autopause.quiet_poll_s": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 60,
+    "description": "Quiet gate: seconds between the waiter's checks."
+  },
+  "autopause.quiet_max_wait_min": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 120,
+    "description": "Quiet gate: minutes after which the waiter gives up without clearing (clear-abandoned, notify_command). Separate from the 30-min request TTL."
+  },
+  "autopause.quiet_subagent_stale_h": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 6,
+    "description": "Quiet gate: an unfinished subagent whose transcript has not changed for this many hours is not counted (a crashed one must not block forever)."
+  },
+  "autopause.quiet_high_used_pct": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 0,
+    "description": "Quiet gate: when > 0, one notify_command message while the clear is deferred at or above this context used%."
+  },
+  "autopause.quiet_child_match": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "shell-snapshots",
+    "description": "Quiet gate: regular expression a child process of the Claude pid must match to count as a live tool shell (Claude Code's Bash tool sources shell-snapshots)."
+  },
+  "autopause.quiet_child_ignore": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "",
+    "description": "Quiet gate: regular expression of child command lines NOT to count (a project's resident watchers)."
   },
   "workflow.windows_enforce": {
     "owner": "broken-windows",

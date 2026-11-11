@@ -5,12 +5,15 @@
  *
  *   "autopause": { "enabled": true, "clear_command": "node /path/to/autopause-tmux-clear.js" }
  *
- * The pause hook spawns this detached, in the project root, once the pause is done (see
- * docs/reference/autopause-contract.md). It:
+ * The pause hook spawns this detached, in the project root, once the pause is done and the
+ * session is quiet (the quiet gate — see docs/reference/autopause-contract.md). It:
  *   1. finds the tmux pane whose process tree contains GSD_CLEAR_CLAUDE_PID,
  *   2. waits (≤ 2 min) until the session is idle (<config>/sessions/<pid>.json status idle|shell),
  *   3. writes the pending record the resume hook needs (only_clear when there is no role id),
- *   4. types `/clear` into the pane, then waits (≤ 45 s) for the resume hook's ack (resumed.json).
+ *   4. types `/clear` into the pane, then waits (≤ 45 s) for the resume hook's ack (resumed.json),
+ *   5. types GSD_CLEAR_RESUME_PROMPT once the NEW session (ack.new_sid) is idle — unless the new
+ *      transcript already has a human prompt (never twice) — and confirms the turn started
+ *      (status not idle, or a prompt in the transcript); ≤ 3 tries, then FAIL in the log.
  *
  * An EXAMPLE, not shipped behaviour: adapt it (pane naming, a `go` line after the clear, notifications).
  * It has not been run against a live tmux by the GSD maintainers. Failure never loses work:
@@ -79,11 +82,54 @@ sleep(600);
 run('tmux', ['send-keys', '-t', pane, 'Enter']);
 log(`sent /clear to ${pane} (pid ${PID}, old ${OLD_SID.slice(0, 8)})`);
 
-for (let t = 0; t <= 45000; t += 500) {
-  try {
-    const ack = JSON.parse(fs.readFileSync(resumed, 'utf8'));
-    if (ack.old_sid === OLD_SID) { log(`resumed: ok=${ack.ok}`); process.exit(ack.ok ? 0 : 1); }
-  } catch (e) { /* not yet */ }
+let ack = null;
+for (let t = 0; t <= 45000 && !ack; t += 500) {
+  try { const j = JSON.parse(fs.readFileSync(resumed, 'utf8')); if (j.old_sid === OLD_SID) ack = j; } catch (e) { /* not yet */ }
+  if (!ack) sleep(500);
+}
+if (!ack) fail('no resume ack within 45 s');
+log(`resumed: ok=${ack.ok}`);
+if (!ack.ok) process.exit(1);
+
+// 5. the resume prompt — the resume hook cannot start a turn.
+const PROMPT = (E.GSD_CLEAR_RESUME_PROMPT || '').trim();
+const NEW_SID = ack.new_sid || '';
+if (!PROMPT || !NEW_SID) { log('no resume prompt / new session id — nothing typed'); process.exit(0); }
+const record = () => { try { return JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'sessions', `${PID}.json`), 'utf8')); } catch (e) { return null; } };
+function humanPrompts() {
+  // <config>/projects/<any>/<new sid>.jsonl: user entries with origin.kind == 'human' (the /clear line excluded)
+  let n = 0;
+  let dirs = [];
+  try { dirs = fs.readdirSync(path.join(CONFIG_DIR, 'projects')); } catch (e) { return 0; }
+  for (const d of dirs) {
+    let text = '';
+    try { text = fs.readFileSync(path.join(CONFIG_DIR, 'projects', d, `${NEW_SID}.jsonl`), 'utf8'); } catch (e) { continue; }
+    for (const line of text.split('\n')) {
+      let o;
+      try { o = JSON.parse(line); } catch (e) { continue; }
+      if (o.type === 'user' && !o.isMeta && o.origin && o.origin.kind === 'human' && !/<command-name>\/clear</.test(JSON.stringify(o.message || ''))) n += 1;
+    }
+  }
+  return n;
+}
+for (let t = 0; ; t += 500) {
+  const r = record();
+  if (r && r.sessionId === NEW_SID && (r.status === 'idle' || r.status === 'shell')) break;
+  if (t > 120000) fail('the new session did not become idle within 2 min — resume prompt not typed');
   sleep(500);
 }
-fail('no resume ack within 45 s');
+const before = humanPrompts();
+if (before > 0) { log('the user already typed in the new session — resume prompt not typed'); process.exit(0); }
+for (let attempt = 1; attempt <= 3; attempt += 1) {
+  if (humanPrompts() > before) { log('a human prompt arrived — not typing'); process.exit(0); }
+  run('tmux', ['send-keys', '-t', pane, '-l', PROMPT]);
+  sleep(600);
+  run('tmux', ['send-keys', '-t', pane, 'Enter']);
+  log(`resume prompt typed (try ${attempt})`);
+  for (let t = 0; t <= 20000; t += 500) {
+    const r = record();
+    if ((r && r.sessionId === NEW_SID && r.status !== 'idle' && r.status !== 'shell') || humanPrompts() > before) { log('resume started'); process.exit(0); }
+    sleep(500);
+  }
+}
+fail('resume prompt typed 3 times but the new session did not start a turn');

@@ -194,7 +194,8 @@ describe('end to end (scratch git project)', () => {
     gitOrThrow(['config', 'user.email', 't@t'], { cwd: dir });
     gitOrThrow(['config', 'user.name', 't'], { cwd: dir });
     const merged = Object.assign({}, config || {});
-    merged.autopause = Object.assign({ enabled: true }, (config && config.autopause) || {});
+    // quiet_gate off: these cases pin the immediate spawn; the gate has its own tests (autopause-quiet-gate.test.cjs).
+    merged.autopause = Object.assign({ enabled: true, quiet_gate: false }, (config && config.autopause) || {});
     fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify(merged));
     fs.writeFileSync(path.join(dir, '.planning', 'STATE.md'), '---\nstatus: executing\n---\n');
     gitOrThrow(['add', '-A'], { cwd: dir });
@@ -220,6 +221,7 @@ describe('end to end (scratch git project)', () => {
     // Settle window: 10 s in production; 1 s here unless a test overrides it.
     const env = { ...process.env, CLAUDE_CONFIG_DIR: cfg, GSD_AUTOPAUSE_SETTLE_MS: '1000' };
     delete env.CLAUDE_CODE_SESSION_ID;
+    delete env.CLAUDE_PROJECT_DIR; // the hooks prefer it over cwd
     Object.assign(env, extraEnv);
     const r = runHookSeam(HOOK_PATH, args, { input: input === undefined ? '' : JSON.stringify({ cwd: dir, ...input }), env, timeoutMs: HOOK_TIMEOUT_MS, cwd: dir });
     let json = null;

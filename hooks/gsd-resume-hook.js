@@ -75,6 +75,7 @@ const {
   DEFAULT_PENDING_FILE, HANDOFF_LATEST_RE, AUTOPAUSE_DEFAULTS,
   readJson, writeJsonAtomic, sid8, toPosix, claudeHome, makeLogger, sleepMs, readStdinJson, readProjectConfig,
   readAutopauseConfig, resolvePendingPath, statePathFor, findLatestContinueHere, commitDocsEnabled, trackedAndClean, findGsdTools,
+  resolveProjectRoot, logDisabledOnce,
 } = require('./lib/autopause-shared.js');
 
 const ON_CRASH = HOOK_ON_CRASH.ALLOW;
@@ -522,7 +523,10 @@ function skipWith(planningDir, log, reason, logDetail) {
 
 function main() {
   const input = readStdinJson();
-  const root = input.cwd || process.cwd();
+  // The session's cwd may be a subdirectory (`cd .planning` survives /clear): resolve the project root.
+  const cwd = input.cwd || process.cwd();
+  const resolved = resolveProjectRoot(cwd);
+  const root = resolved.root;
   const planningDir = path.join(root, '.planning');
   const sid = input.session_id || process.env.CLAUDE_CODE_SESSION_ID || '';
   const config = readProjectConfig(root);
@@ -534,6 +538,7 @@ function main() {
   // Capability gate: without autopause.enabled the only output is the
   // unclaimed-handoff listing (no claim, no commit, nothing written).
   if (!autopause.enabled) {
+    logDisabledOnce('gsd-resume-hook', sid, cwd, resolved, 'autopause.enabled is not true');
     const l = listingLine(planningDir, 'autopause.enabled is false');
     if (l) emit(l);
     allow(undefined);
