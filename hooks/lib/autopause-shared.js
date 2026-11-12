@@ -45,12 +45,12 @@ const GIT_PROBE_TIMEOUT_MS = 15000;
 
 const BASH_VOID_PARTS = [
   // git that writes (options before the verb: -C/-c/--git-dir/--work-tree, quoted paths allowed)
-  String.raw`\bgit\b(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--(?:git-dir|work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)))*\s+(?:(?:commit|merge|rebase|cherry-pick|push|reset|checkout|stash|switch|restore|clean|am|apply|add|revert|pull|update-ref|rm|mv)\b|tag\s+(?:-[adf]|(?![0-9&]*>)[^-\s]\S*)|branch\s+(?:-[dDmMcCu]|(?![0-9&]*>)[^-\s]\S*)|worktree\s+(?:add|remove|move|prune)\b|config\s+(?:--(?:global|local|system|worktree)\s+)*(?:--(?:add|unset|unset-all|replace-all)\b|[A-Za-z][\w.-]*\s+[^\s-]))`,
+  String.raw`\bgit\b(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|[^\s"']\S*)|--(?:git-dir|work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s"']\S*)))*\s+(?:(?:commit|merge|rebase|cherry-pick|push|reset|checkout|stash|switch|restore|clean|am|apply|add|revert|pull|update-ref|rm|mv)\b|tag\s+(?:-[adf]|(?![0-9&]*>)[^-\s]\S*)|branch\s+(?:-[dDmMcCu]|(?![0-9&]*>)[^-\s]\S*)|worktree\s+(?:add|remove|move|prune)\b|config\s+(?:--(?:global|local|system|worktree)\s+)*(?:--(?:add|unset|unset-all|replace-all)\b|[A-Za-z][\w.-]*\s+[^\s-]))`,
   String.raw`\bsed\s+(?:-\S*\s+)*-i`,
   String.raw`\bperl\s+-\S*i`,
   String.raw`\btee\b`,
   // file-changing commands, only where a command can start (not "docker run --rm")
-  String.raw`(?:^\s*|[;&|({\n]\s*|\b(?:then|do|else|sudo|xargs|time|env|nohup)\s+)(?:mv|rm|cp|install|touch|mkdir|ln|chmod|truncate|rsync)\s`,
+  String.raw`(?:^\s*|[;&|({\n"'\x60]\s*|-exec\s+|\b(?:then|do|else)\s+|\b(?:sudo|xargs|env|command|exec|time|nohup)\s+(?:-\S+\s+)*)(?:\w+=\S*\s+)*(?:mv|rm|cp|install|touch|mkdir|ln|chmod|truncate|rsync)(?:\s|$)`,
   String.raw`\bdd\s[^\n]{0,2000}of=`,
   String.raw`\bcurl\s(?:[^\n]{0,2000}\s)?(?:-[a-zA-Z]*o\s+(?!/dev/null\b)|-[a-zA-Z]*O\b|--output\s+(?!/dev/null\b)|--remote-name\b)`,
   // python: a script on stdin, or -c that opens a file for writing / writes
@@ -58,7 +58,7 @@ const BASH_VOID_PARTS = [
   String.raw`\bpython[\d.]*\s+-c\s[\s\S]{0,4000}?(?:\bopen\([^,()\n]{1,300},\s*(?:mode\s*=\s*)?['"][wax+]|\bopen\([^()\n]{0,300}\bmode\s*=\s*['"][wax+]|write_text|write_bytes|\.write\()`,
   String.raw`\bnode\s+(?:-\S+\s+)*(?:-e|--eval|-p)\s[\s\S]{0,4000}?(?:writeFile|appendFile|createWriteStream|rmSync|unlinkSync|renameSync|mkdirSync|copyFile)`,
   // redirects: > and >> (also 2>f and &>f), not /dev/null and not fd duplication (2>&1, >&2)
-  String.raw`>>?\s*(?!&|/dev/null)[^\s&]`,
+  String.raw`>>?(?!>)\s*(?!&|/dev/null)[^\s&]`,
   String.raw`\bgh\s+(?:pr|issue|release)\s+(?:create|merge|edit|close)`,
   // typing into another pane, submitting a job to the scheduler
   String.raw`\bsend-keys\b`,
