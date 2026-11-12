@@ -42,6 +42,30 @@ const GIT_PROBE_TIMEOUT_MS = 15000;
  * is intentionally absent: when unset it is DERIVED from the context monitor's
  * CRITICAL point (see resolveThreshold).
  */
+
+const BASH_VOID_PARTS = [
+  // git that writes (options before the verb: -C/-c/--git-dir/--work-tree, quoted paths allowed)
+  String.raw`\bgit\b(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--(?:git-dir|work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)))*\s+(?:(?:commit|merge|rebase|cherry-pick|push|reset|checkout|stash|switch|restore|clean|am|apply|add|revert|pull|update-ref|rm|mv)\b|tag\s+(?:-[adf]|(?![0-9&]*>)[^-\s]\S*)|branch\s+(?:-[dDmMcCu]|(?![0-9&]*>)[^-\s]\S*)|worktree\s+(?:add|remove|move|prune)\b|config\s+(?:--(?:global|local|system|worktree)\s+)*(?:--(?:add|unset|unset-all|replace-all)\b|[A-Za-z][\w.-]*\s+[^\s-]))`,
+  String.raw`\bsed\s+(?:-\S*\s+)*-i`,
+  String.raw`\bperl\s+-\S*i`,
+  String.raw`\btee\b`,
+  // file-changing commands, only where a command can start (not "docker run --rm")
+  String.raw`(?:^\s*|[;&|({\n]\s*|\b(?:then|do|else|sudo|xargs|time|env|nohup)\s+)(?:mv|rm|cp|install|touch|mkdir|ln|chmod|truncate|rsync)\s`,
+  String.raw`\bdd\s[^\n]{0,2000}of=`,
+  String.raw`\bcurl\s(?:[^\n]{0,2000}\s)?(?:-[a-zA-Z]*o\s+(?!/dev/null\b)|-[a-zA-Z]*O\b|--output\s+(?!/dev/null\b)|--remote-name\b)`,
+  // python: a script on stdin, or -c that opens a file for writing / writes
+  String.raw`\bpython[\d.]*\s+-(?:\s|$)`,
+  String.raw`\bpython[\d.]*\s+-c\s[\s\S]{0,4000}?(?:\bopen\([^,()\n]{1,300},\s*(?:mode\s*=\s*)?['"][wax+]|\bopen\([^()\n]{0,300}\bmode\s*=\s*['"][wax+]|write_text|write_bytes|\.write\()`,
+  String.raw`\bnode\s+(?:-\S+\s+)*(?:-e|--eval|-p)\s[\s\S]{0,4000}?(?:writeFile|appendFile|createWriteStream|rmSync|unlinkSync|renameSync|mkdirSync|copyFile)`,
+  // redirects: > and >> (also 2>f and &>f), not /dev/null and not fd duplication (2>&1, >&2)
+  String.raw`>>?\s*(?!&|/dev/null)[^\s&]`,
+  String.raw`\bgh\s+(?:pr|issue|release)\s+(?:create|merge|edit|close)`,
+  // typing into another pane, submitting a job to the scheduler
+  String.raw`\bsend-keys\b`,
+  String.raw`\bsched_server\.py\s+submit\b|\bremote\.sh\s+run\b`,
+];
+const BASH_VOID_DEFAULT = BASH_VOID_PARTS.join('|');
+
 const AUTOPAUSE_DEFAULTS = Object.freeze({
   enabled: false,
   guard_command: '',
@@ -73,7 +97,7 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   // quiet_nonhuman_void_tools (comma list) or it is a Bash command matching quiet_nonhuman_void_bash_re.
   quiet_nonhuman_void_tools: 'Agent,Edit,Write,MultiEdit,NotebookEdit',
   quiet_nonhuman_void_tool_re: '^mcp__.*__(create|update|batch|delete|write|set)|^(ArtifactData|Artifact)$',
-  quiet_nonhuman_void_bash_re: '\\bgit\\b(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+))*\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout|stash|switch|restore|clean|am|apply|add|tag\\s+[^-\\s]\\S*|tag\\s+-[adf]|branch\\s+(-[dDmMcCu]|[^-\\s]\\S*)|worktree\\s+(add|remove|move|prune))\\b|\\bsed\\s+(-\\S*\\s+)*-i|\\bperl\\s+-\\S*i|\\btee\\b|\\b(mv|rm|cp|install|touch|mkdir|ln|chmod|truncate|rsync)\\s|\\bdd\\s[^\\n]{0,2000}of=|\\bcurl\\s([^\\n]{0,2000}\\s)?(-[a-zA-Z]*[oO]\\b|--output)|\\bpython3?\\s+-c\\s[^\\n]{0,2000}(open\\([^\\n]{0,2000}[\'"][wa]|write_text|write_bytes)|(^|[^0-9&>])>>?\\s*(?!&|/dev/null)\\S|\\bgh\\s+(pr|issue|release)\\s+(create|merge|edit|close)',
+  quiet_nonhuman_void_bash_re: BASH_VOID_DEFAULT,
   quiet_poll_s: 60,
   quiet_max_wait_min: 120,
   quiet_subagent_stale_h: 6,
@@ -418,14 +442,15 @@ function safeRegExp(src, fallback, flags = '') {
 const WARNED_BAD_RE = new Set();
 /** A configured regexp for the non-human void keys; an invalid one is logged once per process and then ignored. */
 function voidRegExp(key, v) {
-  const src = v == null ? AUTOPAUSE_DEFAULTS[key] : v;
+  const def = AUTOPAUSE_DEFAULTS[key];
+  const src = v == null ? def : v;
   if (!src) return null;
   try { return new RegExp(src); } catch (e) {
     if (!WARNED_BAD_RE.has(key + '|' + src)) {
       WARNED_BAD_RE.add(key + '|' + src);
-      try { makeLogger(path.join(claudeHome(), 'logs', 'gsd-autopause.log'))(`config: autopause.${key} is not a valid regular expression (${e.message}) - ignored`); } catch (e2) { /* best effort */ }
+      try { makeLogger(path.join(claudeHome(), 'logs', 'gsd-autopause.log'))(`config: autopause.${key} is not a valid regular expression (${e.message}) - using the default`); } catch (e2) { /* best effort */ }
     }
-    return null;
+    try { return def ? new RegExp(def) : null; } catch (e3) { return null; }
   }
 }
 

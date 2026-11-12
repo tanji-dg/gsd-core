@@ -217,10 +217,8 @@ human's last input or the end of the reply to it), and their tool calls are reco
 like a human turn's call and voids the pause: a tool named in `quiet_nonhuman_void_tools` (default
 `Agent,Edit,Write,MultiEdit,NotebookEdit`), a tool name matching `quiet_nonhuman_void_tool_re` (default: MCP
 `create|update|batch|delete|write|set` tools, `Artifact`, `ArtifactData`), or a Bash command matching
-`quiet_nonhuman_void_bash_re` (default: state-changing `git` incl. `git -C dir` / `git -c k=v`, `sed -i`, `tee`,
-`>`/`>>` redirects other than `/dev/null` and fd duplication, `mv|rm|cp|install`, `gh pr|issue|release`
-create/merge/edit/close; a false positive only stops the clear). The default covers representative writes only and is not complete (most writes done inside a script do not match); a false positive only stops the clear. An invalid regular expression is logged once
-(`gsd-autopause.log`) and ignored. So a done pause survives peer messages and
+`quiet_nonhuman_void_bash_re` (default: state-changing `git` incl. `git -C dir` / `-c k=v` / `--git-dir`, `sed -i`, `perl -i`, `tee`,
+`>`/`>>`/`2>`/`&>` redirects other than `/dev/null` and fd duplication, `mv|rm|cp|install|touch|mkdir|...` at a command position, `curl -o` (not `/dev/null`), `python -` or `python -c` / `node -e` that write, `gh pr|issue|release` writes, `tmux send-keys`, sched `submit`; see capability.json for the full pattern; a false positive only stops the clear). The default covers representative writes only and is not complete (most writes done inside a script do not match); a false positive only stops the clear. An invalid regular expression is logged once (`gsd-autopause.log`) and the default is used instead. So a done pause survives peer messages and
 subagent completions that the session merely answers. A human prompt after the pause still voids it, and
 so do tool calls in a human turn. Read-only work (Read, SendMessage, ...) does not void it. Set `quiet_ignore_nonhuman_input: false` for
 the old, stricter rule (every tool call after the pause voids it, replies extend the human check).

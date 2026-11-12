@@ -433,7 +433,16 @@ describe('non-human input (peer, task-notification, injections)', () => {
     assert.equal(run(toolN(NOW - 90000, 'ArtifactData')), true);
   });
 
-  test('an invalid void regexp is logged once and ignored', (t) => {
+  test('non-human turn: wider writes void; read-only look-alikes do not', (t) => {
+    const run = (c) => facts([human(PAUSE_DONE - 5000), peerMeta(NOW - 100000), toolN(NOW - 90000, 'Bash', { command: c })], PAUSE_DONE, t).progressed;
+    for (const c of ['ls 2>f', 'ls &>f', 'git revert abc', 'git pull', 'git update-ref refs/x abc', 'git config user.name foo', 'git config --global --add k v',
+      'git -C "/path with space" commit -m x', "python3 - <<EOF\nprint(1)\nEOF", 'python3 -c "\nopen(\'f\',\'w\').write(\'x\')\n"', 'python3 -c "import pathlib; pathlib.Path(\'f\').write_text(\'x\')"',
+      'node -e "require(\'fs\').writeFileSync(\'f\',\'x\')"', 'tmux send-keys -t x:0 hi Enter', 'uv run python scripts/dev/sched_server.py submit -- cmd', 'cd x && rm f', 'sudo rm f']) assert.equal(run(c), true, c);
+    for (const c of ['curl -s -o /dev/null -w "%{http_code}" http://x', "python3 -c \"import json; d=json.load(open('weights.json')); print(d['agents'])\"", 'git branch 2>/dev/null', 'git config --get user.name', 'git config user.name',
+      'docker run --rm img', 'node -e "console.log(1)"', 'git tag 2>/dev/null', 'ls -l 2>&1 | head']) assert.equal(run(c), false, c);
+  });
+
+  test('an invalid void regexp is logged once and the default is used', (t) => {
     const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-ap-bad-'));
     t.after(() => cleanup(cfg));
     const prev = process.env.CLAUDE_CONFIG_DIR;
@@ -441,7 +450,8 @@ describe('non-human input (peer, task-notification, injections)', () => {
     t.after(() => { if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev; });
     const q = settings({ quiet_nonhuman_void_tool_re: '(' });
     settings({ quiet_nonhuman_void_tool_re: '(' });
-    assert.equal(q.nonhumanVoid.toolRe, null);
+    assert.ok(q.nonhumanVoid.toolRe && q.nonhumanVoid.toolRe.test('Artifact'));
+    assert.ok(q.nonhumanVoid.bashRe.test('git commit'));
     const log = fs.readFileSync(path.join(cfg, 'logs', 'gsd-autopause.log'), 'utf8');
     assert.equal(log.split('quiet_nonhuman_void_tool_re').length - 1, 1);
   });
