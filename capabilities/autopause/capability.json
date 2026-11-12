@@ -104,6 +104,16 @@
       "default": "status,children,subagents,human,queue,progress,waiting",
       "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none still running: meta without finished:true), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
     },
+    "autopause.quiet_ignore_subagents": {
+      "type": "boolean",
+      "default": false,
+      "description": "Quiet gate: true = subagents still running (meta without finished:true) do not defer the clear (the `subagents` check still looks; facts.subagents_ignored records them). Use it where /clear does not stop them. false = they defer the clear."
+    },
+    "autopause.quiet_ignore_children": {
+      "type": "boolean",
+      "default": false,
+      "description": "Quiet gate: true = the session's background tool shells (children matching quiet_child_match) do not defer the clear (the `children` check still looks; facts.children_ignored records them). false = they defer the clear. The `status` check is unaffected: a busy host status still defers (clear_command also waits for idle before typing /clear)."
+    },
     "autopause.quiet_idle_s": {
       "type": "number",
       "default": 60,

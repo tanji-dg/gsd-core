@@ -197,9 +197,9 @@ command; it records `clear-deferred` and spawns a detached waiter
 
 | check | quiet when |
 |---|---|
-| `status` | `<config>/sessions/<pid>.json` still has our session id, status `idle`/`shell`, unchanged for ≥ `quiet_idle_s` (60) |
-| `children` | no child of the Claude pid whose command line matches `quiet_child_match` (default `shell-snapshots` — the Bash tool's shells, background ones included; resident MCP servers do not match) and not `quiet_child_ignore` |
-| `subagents` | no **running** subagent: no `<transcript>/subagents/agent-*.meta.json` without `finished: true` (the host adds the key when a subagent ends and omits it while it runs), among those changed within `quiet_subagent_stale_h` (6). A finished subagent's last words ("Waiting…") are not looked at |
+| `status` | `<config>/sessions/<pid>.json` still has our session id, status `idle`/`shell`, unchanged for ≥ `quiet_idle_s` (60). A `busy` status always defers (no ignore key): it is a live turn of the main session, and a project's `clear_command` should itself wait for idle before typing `/clear` |
+| `children` | no child of the Claude pid whose command line matches `quiet_child_match` (default `shell-snapshots` — the Bash tool's shells, background ones included; resident MCP servers do not match) and not `quiet_child_ignore`. With `quiet_ignore_children: true` (default false) live shells are only recorded in the facts (`children_ignored`) and do not defer the clear |
+| `subagents` | no **running** subagent: no `<transcript>/subagents/agent-*.meta.json` without `finished: true` (the host adds the key when a subagent ends and omits it while it runs), among those changed within `quiet_subagent_stale_h` (6). A finished subagent's last words ("Waiting…") are not looked at. With `quiet_ignore_subagents: true` (default false) running ones are only recorded in the facts (`subagents_ignored`) and do not defer the clear |
 | `human` | ≥ `quiet_human_s` (300) since the last human prompt (`origin.kind == "human"`) — counted from the end of its reply when that reply is the last turn |
 | `queue` | no queued message (transcript `queue-operation` enqueue − dequeue − remove) |
 | `progress` | no human prompt and no tool call in the transcript after the pause was found done |

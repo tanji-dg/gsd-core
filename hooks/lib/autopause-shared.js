@@ -70,6 +70,10 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   quiet_high_used_pct: 0,
   quiet_child_match: 'shell-snapshots',
   quiet_child_ignore: '',
+  // true = the checks still look (facts record what was alive) but running subagents / the
+  // session's background shells do not defer the clear. false = they defer it (the old behaviour).
+  quiet_ignore_subagents: false,
+  quiet_ignore_children: false,
   // Last words that mean "still waiting for something" — the waiting check, which only applies
   // BEFORE the pause is done (after it the last words are the pause's own report).
   quiet_waiting_re: '^(waiting\\b|still waiting\\b|i will wait\\b)',
@@ -418,6 +422,8 @@ function quietSettings(autopause) {
     highUsedPct: Number(a.quiet_high_used_pct) || 0,
     childMatch: safeRegExp(a.quiet_child_match, /shell-snapshots/),
     childIgnore: safeRegExp(a.quiet_child_ignore, null),
+    ignoreSubagents: a.quiet_ignore_subagents === true,
+    ignoreChildren: a.quiet_ignore_children === true,
     waitingRe: safeRegExp(a.quiet_waiting_re, null, 'i') || safeRegExp(AUTOPAUSE_DEFAULTS.quiet_waiting_re, /^waiting\b/i, 'i'),
     repauseMax: Number(a.quiet_repause_max),
     repauseGapMs: Number(a.quiet_repause_gap_min) * 60000,
@@ -640,14 +646,22 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
     const kids = pid ? liveToolChildren(pid, s) : null;
     facts.children = kids ? kids.map((k) => k.pid) : null;
     if (kids === null) unknown.push(pid ? 'children: ps unavailable' : 'children: Claude pid unknown');
-    else if (kids.length) reasons.push(`${kids.length} background shell(s) of the session alive (${kids.map((k) => k.pid).join(',')})`);
+    else if (kids.length) {
+      const msg = `${kids.length} background shell(s) of the session alive (${kids.map((k) => k.pid).join(',')})`;
+      if (s.ignoreChildren) facts.children_ignored = msg;
+      else reasons.push(msg);
+    }
   }
   if (on('subagents')) {
     if (!transcriptPath) unknown.push('subagents: transcript path unknown');
     else {
       const live = liveSubagents(transcriptPath, s, nowMs);
       facts.subagents = live;
-      if (live.length) reasons.push(`subagent(s) not done: ${live.join(', ')}`);
+      if (live.length) {
+        const msg = `subagent(s) not done: ${live.join(', ')}`;
+        if (s.ignoreSubagents) facts.subagents_ignored = msg;
+        else reasons.push(msg);
+      }
     }
   }
   return { quiet: reasons.length === 0, progressed, reasons, unknown, gone, facts };

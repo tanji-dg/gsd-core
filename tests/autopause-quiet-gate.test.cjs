@@ -223,6 +223,37 @@ describe('transcriptFacts / assessQuiet', () => {
     assert.deepEqual(live(), [], 'older than quiet_subagent_stale_h → not counted');
   });
 
+  test('quiet_ignore_subagents / quiet_ignore_children: false defers as before, true only records the facts', (t) => {
+    const { tp } = setup(t, [human(NOW - 900000)]);
+    const sub = path.join(tp.replace(/\.jsonl$/, ''), 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, 'agent-run.meta.json'), '{}');
+    fs.writeFileSync(path.join(sub, 'agent-run.jsonl'), jsonl([say(Date.now() - 1000, 'working')]));
+    const bin = tmp(t, 'gsd-ap-ign-');
+    fs.writeFileSync(path.join(bin, 'ps'), '#!/bin/sh\nprintf "  11  ' + LIVE + ' /bin/bash -c source /h/.claude/shell-snapshots/s.sh && sleep 99\\n"\n');
+    fs.chmodSync(path.join(bin, 'ps'), 0o755);
+    const prev = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${prev}`;
+    t.after(() => { process.env.PATH = prev; });
+    const run = (over) => shared.assessQuiet({ sid: 'QGSID', pid: LIVE, transcriptPath: tp, sinceMs: NOW - 60000, settings: settings(Object.assign({ quiet_checks: 'children,subagents' }, over)), nowMs: Date.now() });
+    const def = run({});
+    assert.equal(def.quiet, false);
+    assert.equal(def.reasons.length, 2, def.reasons.join('; '));
+    assert.equal(run({ quiet_ignore_subagents: false, quiet_ignore_children: false }).reasons.length, 2);
+    const noSub = run({ quiet_ignore_subagents: true });
+    assert.equal(noSub.reasons.length, 1);
+    assert.match(noSub.reasons[0], /background shell/);
+    assert.match(noSub.facts.subagents_ignored, /run \(running\)/);
+    const noKids = run({ quiet_ignore_children: true });
+    assert.equal(noKids.reasons.length, 1);
+    assert.match(noKids.reasons[0], /subagent/);
+    assert.match(noKids.facts.children_ignored, /background shell/);
+    const both = run({ quiet_ignore_subagents: true, quiet_ignore_children: true });
+    assert.equal(both.quiet, true, both.reasons.join('; '));
+    assert.deepEqual(both.facts.children, [11]);
+    assert.ok(both.facts.subagents.length === 1);
+  });
+
   test('unknown material is skipped, never keeps the gate shut', (t) => {
     setup(t, [human(NOW - 900000)]);
     const a = shared.assessQuiet({ sid: 'QGSID', pid: null, transcriptPath: '', sinceMs: NOW - 60000, settings: settings(), nowMs: NOW });
