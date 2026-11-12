@@ -50,7 +50,7 @@ const BASH_VOID_PARTS = [
   String.raw`\bperl\s+-\S*i`,
   String.raw`\btee\b`,
   // file-changing commands, only where a command can start (not "docker run --rm")
-  String.raw`(?:^\s*|[;&|({\n"'\x60]\s*|-exec\s+|\b(?:then|do|else)\s+|\b(?:sudo|xargs|env|command|exec|time|nohup)\s+(?:-\S+\s+)*)(?:\w+=\S*\s+)*(?:mv|rm|cp|install|touch|mkdir|ln|chmod|truncate|rsync)(?:\s|$)`,
+  String.raw`(?:^\s*|[;&|({\n\x60]\s*|\bssh\s[^\n"'|;&]{0,200}?["']\s*|\b(?:ba|z|da)?sh\s+-\w*c\s+["']\s*|\beval\s+["']\s*|-exec\s+|\b(?:then|do|else)\s+|\b(?:sudo|xargs|env|command|exec|time|nohup)\s+(?:-\S+\s+)*)(?:\w+=\S*\s+)*(?:mv|rm|cp|install|touch|mkdir|ln|chmod|truncate|rsync)(?:\s|$)`,
   String.raw`\bdd\s[^\n]{0,2000}of=`,
   String.raw`\bcurl\s(?:[^\n]{0,2000}\s)?(?:-[a-zA-Z]*o\s+(?!/dev/null\b)|-[a-zA-Z]*O\b|--output\s+(?!/dev/null\b)|--remote-name\b)`,
   // python: a script on stdin, or -c that opens a file for writing / writes

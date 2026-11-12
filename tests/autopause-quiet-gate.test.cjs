@@ -444,8 +444,8 @@ describe('non-human input (peer, task-notification, injections)', () => {
 
   test('void regexp: command-position prefixes, >> /dev/null, and no catastrophic backtracking', () => {
     const re = shared.quietSettings(shared.readAutopauseConfig('', { autopause: {} })).nonhumanVoid.bashRe;
-    for (const c of ["ssh egan 'rm -rf x'", "bash -c 'rm x'", 'xargs -0 rm', 'sudo -n rm f', 'env X=1 rm f', 'X=1 rm f', 'find . -exec rm {} \\;', 'ssh egan "mv a b"', 'echo `rm f`', 'command rm f', 'exec mv a b', 'xargs rm', 'env X=1 rm f']) assert.ok(re.test(c), c);
-    for (const c of ['ls >>/dev/null', 'ls 2>>/dev/null', 'git -C "x" log', 'docker run --rm img']) assert.ok(!re.test(c), c);
+    for (const c of ["ssh egan 'rm -rf x'", "bash -c 'rm x'", 'xargs -0 rm', 'sudo -n rm f', 'env X=1 rm f', 'X=1 rm f', 'find . -exec rm {} \\;', 'ssh egan "mv a b"', 'echo `rm f`', "ssh -p 22 egan 'rm x'", "sh -c 'rm x'", 'eval "rm x"', "bash -lc 'mv a b'", 'command rm f', 'exec mv a b', 'xargs rm', 'env X=1 rm f']) assert.ok(re.test(c), c);
+    for (const c of ['ls >>/dev/null', 'ls 2>>/dev/null', 'grep -r "rm " .', 'echo "rm -rf is dangerous"', 'echo "mkdir foo"', "echo 'mv a b'", 'git -C "x" log', 'docker run --rm img']) assert.ok(!re.test(c), c);
     const t1 = process.hrtime.bigint();
     re.test('git -C "x" '.repeat(40) + 'log');
     assert.ok(Number(process.hrtime.bigint() - t1) / 1e6 < 50, 'slow on repeated git -C "x"');
@@ -456,6 +456,15 @@ describe('non-human input (peer, task-notification, injections)', () => {
         assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 50, `slow on ${unit}`);
       }
     }
+  });
+
+  test('void regexp default in JS equals the capability.json default and the registry', () => {
+    const js = shared.quietSettings(shared.readAutopauseConfig('', { autopause: {} })).nonhumanVoid.bashRe.source;
+    const key = 'autopause.quiet_nonhuman_void_bash_re';
+    const cap = require('../capabilities/autopause/capability.json').config[key].default;
+    assert.equal(new RegExp(cap).source, js);
+    const reg = fs.readFileSync(path.join(__dirname, '..', 'gsd-core/bin/lib/capability-registry.cjs'), 'utf8');
+    assert.equal(reg.split(JSON.stringify(cap)).length - 1, 2);
   });
 
   test('an invalid void regexp is logged once and the default is used', (t) => {
