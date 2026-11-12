@@ -572,7 +572,7 @@ const capabilities = {
       "autopause.quiet_checks": {
         "type": "string",
         "default": "status,children,subagents,human,queue,progress,waiting",
-        "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
+        "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none still running: meta without finished:true), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
       },
       "autopause.quiet_idle_s": {
         "type": "number",
@@ -617,17 +617,27 @@ const capabilities = {
       "autopause.quiet_waiting_re": {
         "type": "string",
         "default": "^(waiting\\b|still waiting\\b|i will wait\\b)",
-        "description": "Quiet gate: case-insensitive regular expression for last words that mean \"still waiting for something\" — a subagent's (finished but waiting) and the session's own (the waiting check). Set it for sessions that do not write English."
+        "description": "Quiet gate: case-insensitive regular expression for the session's own last words that mean \"still waiting for something\" (the waiting check). Applied only before the pause is done: once it is done the last words are the pause's report and never defer the clear; a finished subagent's last words are never looked at."
       },
       "autopause.quiet_repause_max": {
         "type": "number",
         "default": 2,
-        "description": "Quiet gate: how many times one pause may be asked again after the conversation moved on; then one notify_command message and no more asking."
+        "description": "Quiet gate: how many times one pause may be asked again after the conversation moved on; then one notify_command message and the Stop goes back to the normal threshold decision (one request per 30 min)."
       },
       "autopause.quiet_repause_gap_min": {
         "type": "number",
         "default": 20,
-        "description": "Quiet gate: minimum minutes between two repause requests. A repause is also asked only at a Stop where the human's last input is at least quiet_human_s old."
+        "description": "Quiet gate: minimum minutes between two repause requests. A repause is also asked only at a Stop where the human's last input is at least quiet_human_s old. Both conditions are skipped while context used% is at or above the pause threshold."
+      },
+      "autopause.quiet_defer_notify_min": {
+        "type": "number",
+        "default": 10,
+        "description": "Quiet gate: minutes a done pause may stay clear-deferred before one notify_command message (session id, reason, elapsed time). 0 = no such message."
+      },
+      "autopause.quiet_defer_renotify_min": {
+        "type": "number",
+        "default": 30,
+        "description": "Quiet gate: after the quiet_defer_notify_min message, minutes between further messages while the clear stays deferred. 0 = no repeats."
       }
     },
     "hooks": [],
@@ -5288,6 +5298,8 @@ const configKeys = {
   "autopause.quiet_waiting_re": "autopause",
   "autopause.quiet_repause_max": "autopause",
   "autopause.quiet_repause_gap_min": "autopause",
+  "autopause.quiet_defer_notify_min": "autopause",
+  "autopause.quiet_defer_renotify_min": "autopause",
   "workflow.windows_enforce": "broken-windows",
   "review.models.claude": "claude",
   "review.max_prompt_tokens_per_reviewer.claude": "claude",
@@ -5518,7 +5530,7 @@ const configSchema = {
     "owner": "autopause",
     "type": "string",
     "default": "status,children,subagents,human,queue,progress,waiting",
-    "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
+    "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none still running: meta without finished:true), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
   },
   "autopause.quiet_idle_s": {
     "owner": "autopause",
@@ -5572,19 +5584,31 @@ const configSchema = {
     "owner": "autopause",
     "type": "string",
     "default": "^(waiting\\b|still waiting\\b|i will wait\\b)",
-    "description": "Quiet gate: case-insensitive regular expression for last words that mean \"still waiting for something\" — a subagent's (finished but waiting) and the session's own (the waiting check). Set it for sessions that do not write English."
+    "description": "Quiet gate: case-insensitive regular expression for the session's own last words that mean \"still waiting for something\" (the waiting check). Applied only before the pause is done: once it is done the last words are the pause's report and never defer the clear; a finished subagent's last words are never looked at."
   },
   "autopause.quiet_repause_max": {
     "owner": "autopause",
     "type": "number",
     "default": 2,
-    "description": "Quiet gate: how many times one pause may be asked again after the conversation moved on; then one notify_command message and no more asking."
+    "description": "Quiet gate: how many times one pause may be asked again after the conversation moved on; then one notify_command message and the Stop goes back to the normal threshold decision (one request per 30 min)."
   },
   "autopause.quiet_repause_gap_min": {
     "owner": "autopause",
     "type": "number",
     "default": 20,
-    "description": "Quiet gate: minimum minutes between two repause requests. A repause is also asked only at a Stop where the human's last input is at least quiet_human_s old."
+    "description": "Quiet gate: minimum minutes between two repause requests. A repause is also asked only at a Stop where the human's last input is at least quiet_human_s old. Both conditions are skipped while context used% is at or above the pause threshold."
+  },
+  "autopause.quiet_defer_notify_min": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 10,
+    "description": "Quiet gate: minutes a done pause may stay clear-deferred before one notify_command message (session id, reason, elapsed time). 0 = no such message."
+  },
+  "autopause.quiet_defer_renotify_min": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 30,
+    "description": "Quiet gate: after the quiet_defer_notify_min message, minutes between further messages while the clear stays deferred. 0 = no repeats."
   },
   "workflow.windows_enforce": {
     "owner": "broken-windows",

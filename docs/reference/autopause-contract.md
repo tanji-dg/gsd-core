@@ -199,11 +199,11 @@ command; it records `clear-deferred` and spawns a detached waiter
 |---|---|
 | `status` | `<config>/sessions/<pid>.json` still has our session id, status `idle`/`shell`, unchanged for ≥ `quiet_idle_s` (60) |
 | `children` | no child of the Claude pid whose command line matches `quiet_child_match` (default `shell-snapshots` — the Bash tool's shells, background ones included; resident MCP servers do not match) and not `quiet_child_ignore` |
-| `subagents` | no `<transcript>/subagents/agent-*.meta.json` without `finished: true`, and none finished with last words "Waiting…" (its background job lives on), among those changed within `quiet_subagent_stale_h` (6) |
+| `subagents` | no **running** subagent: no `<transcript>/subagents/agent-*.meta.json` without `finished: true` (the host adds the key when a subagent ends and omits it while it runs), among those changed within `quiet_subagent_stale_h` (6). A finished subagent's last words ("Waiting…") are not looked at |
 | `human` | ≥ `quiet_human_s` (300) since the last human prompt (`origin.kind == "human"`) — counted from the end of its reply when that reply is the last turn |
 | `queue` | no queued message (transcript `queue-operation` enqueue − dequeue − remove) |
 | `progress` | no human prompt and no tool call in the transcript after the pause was found done |
-| `waiting` | the session's own last words do not match `quiet_waiting_re` (default English "Waiting…"; set it for other languages) |
+| `waiting` | the session's own last words do not match `quiet_waiting_re` (default English "Waiting…"; set it for other languages) — **only before the pause is done**. The waiter runs after it, where the last words are the pause's own report ("committed … waiting for the automatic /clear"): there a match is noted in the logged facts (`last_words_waiting`) and never defers the clear |
 
 A check whose material cannot be read — no `transcript_path` in the Stop input or an unreadable
 transcript, no `sessions/<pid>.json` or no status in it, no `ps` — is **unknown**: logged (and
@@ -223,9 +223,17 @@ Then it spawns `clear_command` (`clear-spawned`, the facts it saw are logged). W
   done_command's old mark no longer counts and a handoff must be newer than the deferral) and
   blocks with "run the pause again" only when the human's last input is ≥ `quiet_human_s` old,
   ≥ `quiet_repause_gap_min` (20) after the previous repause, and at most `quiet_repause_max` (2)
-  times per pause — then one `notify_command` message and no more asking (a hand-run pause
-  re-arms). Until then the Stop does nothing (no threshold request either); the session is not
-  cleared.
+  times per pause. While context used% is at or above the pause threshold the first two
+  conditions are skipped (the pause cannot wait for a lull); the count still applies. Once the
+  count is used up: one `notify_command` message, and every later Stop takes the normal decision
+  again — a threshold request at most once per 30 min counted from the last (re)pause request
+  (the count is carried, so a further void does not start a new round of repauses), or a
+  hand-run pause (`--request-now` first when `done_command` is used). The session is not cleared
+  by a void pause.
+- **Done but still deferred**: after `quiet_defer_notify_min` (10) one `notify_command` message
+  with the session id, the reason and the elapsed time; repeated every
+  `quiet_defer_renotify_min` (30) while the deferral lasts (`state.defer_notified_at`,
+  `defer_notify_count`). 0 switches the first message / the repeats off.
 - **Never quiet** within `quiet_max_wait_min` (120; the 30-min request TTL covers request → done
   only): `clear-abandoned`, one `notify_command` message, nothing typed.
 - `quiet_high_used_pct` > 0: one `notify_command` message while deferred at or above it.
@@ -234,8 +242,8 @@ Then it spawns `clear_command` (`clear-spawned`, the facts it saw are logged). W
 `quiet_gate: false` restores the immediate spawn.
 
 Known false "quiet" (not detected): background work detached from the Claude process (`setsid`,
-`nohup … &` re-parented to init), waiting on another session's reply or a scheduled wake-up when
-the last words do not match `quiet_waiting_re`, remote jobs waited on without a local process,
+`nohup … &` re-parented to init), waiting on another session's reply or a scheduled wake-up (what the
+session says after a done pause is not evidence either way), remote jobs waited on without a local process,
 and a subagent that died without `finished` in its meta (counted as running for up to
 `quiet_subagent_stale_h`, a false "busy" instead).
 

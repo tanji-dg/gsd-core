@@ -70,8 +70,13 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   quiet_high_used_pct: 0,
   quiet_child_match: 'shell-snapshots',
   quiet_child_ignore: '',
-  // Last words that mean "still waiting for something" (a subagent's, or the session's own).
+  // Last words that mean "still waiting for something" — the waiting check, which only applies
+  // BEFORE the pause is done (after it the last words are the pause's own report).
   quiet_waiting_re: '^(waiting\\b|still waiting\\b|i will wait\\b)',
+  // Done but still deferred: first notify_command message after this many minutes, then every
+  // quiet_defer_renotify_min (0 = no first message / no repeats).
+  quiet_defer_notify_min: 10,
+  quiet_defer_renotify_min: 30,
   // Repause (the conversation moved on after the pause): at most this many per pause, this far
   // apart, and only at a Stop where the human has been quiet for quiet_human_s.
   quiet_repause_max: 2,
@@ -416,6 +421,8 @@ function quietSettings(autopause) {
     waitingRe: safeRegExp(a.quiet_waiting_re, null, 'i') || safeRegExp(AUTOPAUSE_DEFAULTS.quiet_waiting_re, /^waiting\b/i, 'i'),
     repauseMax: Number(a.quiet_repause_max),
     repauseGapMs: Number(a.quiet_repause_gap_min) * 60000,
+    deferNotifyMs: Number(a.quiet_defer_notify_min) * 60000,
+    deferRenotifyMs: Number(a.quiet_defer_renotify_min) * 60000,
   };
 }
 
@@ -534,26 +541,15 @@ function liveToolChildren(pid, settings) {
   return out;
 }
 
-function lastAssistantText(jsonl) {
-  let text = '';
-  try { ({ text } = readTail(jsonl, 256 * 1024)); } catch (e) { return ''; }
-  const lines = text.split('\n');
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    let o;
-    try { o = JSON.parse(lines[i]); } catch (e) { continue; }
-    if (o.type !== 'assistant') continue;
-    const c = o.message && o.message.content;
-    const t = Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n') : (typeof c === 'string' ? c : '');
-    if (t.trim()) return t.trim();
-  }
-  return '';
-}
-
-
 /**
- * Subagents of the session that are still working: meta without finished:true,
- * or finished but whose last words are "Waiting…" (its background job lives on),
- * among those whose transcript changed within subagentStaleMs.
+ * Subagents of the session that are still RUNNING: the host writes
+ * `finished: true` into <transcript>/subagents/agent-<id>.meta.json when a
+ * subagent ends and leaves the key out while it runs, so "no finished:true"
+ * is the only mark of a live one (among those whose transcript changed within
+ * subagentStaleMs — a subagent that died with its session never gets the mark).
+ * What a FINISHED subagent said last is not looked at: "Waiting…" as its final
+ * words is a report, not work — anything it left running shows up as a tool
+ * shell (children) or as another subagent.
  */
 function liveSubagents(tp, settings, nowMs) {
   if (!tp) return [];
@@ -569,8 +565,7 @@ function liveSubagents(tp, settings, nowMs) {
     try { mt = fs.statSync(jl).mtimeMs; } catch (e) { mt = 0; }
     if (!(nowMs - mt < settings.subagentStaleMs)) continue;
     const id = n.slice('agent-'.length, -'.meta.json'.length);
-    if (meta.finished !== true) { out.push(`${id} (running)`); continue; }
-    if (settings.waitingRe.test(lastAssistantText(jl))) out.push(`${id} (finished with "Waiting…")`);
+    if (meta.finished !== true) out.push(`${id} (running)`);
   }
   return out;
 }
@@ -584,8 +579,15 @@ function liveSubagents(tp, settings, nowMs) {
  * Returns { quiet, progressed, reasons: [..], unknown: [..], gone, facts: {..} }
  * where `gone` says the session this was for no longer exists (cleared by hand,
  * closed): the caller stops waiting.
+ *
+ * `pauseDone` (the waiter always passes true): the pause is complete, so the
+ * session's last words are the pause's own report ("committed … waiting for the
+ * automatic /clear") — or a text-only reply after it — and say nothing about
+ * work in flight. The `waiting` check is then NOT applied (a match is only
+ * noted in facts.last_words_waiting); real work after a done pause is caught
+ * by progress / children / subagents / status / queue.
  */
-function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date.now() }) {
+function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date.now(), pauseDone = false }) {
   const s = settings;
   const reasons = [];
   const unknown = [];
@@ -614,7 +616,8 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
       if (nowMs - ref < s.humanMs) reasons.push(`${Math.round((nowMs - ref) / 1000)} s since the human's last input${lastTurnIsReply ? ' or its reply' : ''} < ${s.humanMs / 1000} s`);
     }
     if (on('waiting') && tf.lastAssistantText && s.waitingRe.test(tf.lastAssistantText)) {
-      reasons.push(`the session's last words say it is waiting ("${tf.lastAssistantText.slice(0, 60).replace(/\s+/g, ' ')}")`);
+      if (pauseDone) facts.last_words_waiting = 'ignored (pause done)';
+      else reasons.push(`the session's last words say it is waiting ("${tf.lastAssistantText.slice(0, 60).replace(/\s+/g, ' ')}")`);
     }
   }
   if (on('status') || on('children')) {

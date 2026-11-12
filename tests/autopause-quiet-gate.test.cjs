@@ -27,6 +27,15 @@ const shared = require('../hooks/lib/autopause-shared.js');
 const { splitLines } = require('../gsd-core/bin/lib/text-lines.cjs');
 
 const PAUSE = path.join(__dirname, '..', 'hooks', 'gsd-pause-hook.js');
+const pauseHook = require('../hooks/gsd-pause-hook.js');
+// What a session really says right after its pause is done (the 2026-11-12 incident: these
+// last words matched a project's Japanese quiet_waiting_re and held a done pause for 20+ min).
+const PAUSE_REPORTS = [
+  '区切りの記録を .planning に書き、コミットしました（8407e4b7）。このあと自動で /clear が入るのを待ちます',
+  'このまま /clear が自動で入るのを待ちます',
+  '区切りをやり直し、記録を書き直してコミットしました。このまま /clear が自動で入るのを待ちます',
+];
+const JA_WAITING_RE = '^(waiting\\b|still waiting\\b|i will wait\\b)|待ち|待って|待つ';
 const RESUME = path.join(__dirname, '..', 'hooks', 'gsd-resume-hook.js');
 const HOOK_TIMEOUT_MS = 60000;
 const NOW = Date.parse('2026-11-12T00:00:00Z');
@@ -189,7 +198,7 @@ describe('transcriptFacts / assessQuiet', () => {
     assert.equal(assess(tp, NOW - 60000, { quiet_checks: 'status' }).quiet, true, 'checks are switchable');
   });
 
-  test('subagents: running, finished with "Waiting…", stale ones ignored', (t) => {
+  test('subagents: only a running one (no finished:true) counts; finished with "Waiting…" does not; stale ones ignored', (t) => {
     const { tp } = setup(t, [human(NOW - 900000)]);
     const sub = path.join(tp.replace(/\.jsonl$/, ''), 'subagents');
     fs.mkdirSync(sub, { recursive: true });
@@ -201,12 +210,16 @@ describe('transcriptFacts / assessQuiet', () => {
     const live = () => shared.liveSubagents(tp, settings(), Date.now());
     assert.deepEqual(live(), []);
     agent('wait', { finished: true }, [say(NOW - 1000, 'Waiting for the job notification.')]);
-    assert.deepEqual(live(), ['wait (finished with "Waiting…")']);
-    agent('run', {}, [say(NOW - 1000, 'working')]);
+    agent('waitja', { finished: true }, [say(NOW - 1000, '通知を待ちます')]);
+    assert.deepEqual(live(), [], 'a FINISHED subagent is done whatever its last words are');
+    assert.deepEqual(shared.liveSubagents(tp, settings({ quiet_waiting_re: JA_WAITING_RE }), Date.now()), [], 'also with a waiting pattern that matches them');
+    agent('run', {}, [say(NOW - 1000, 'Waiting for the job notification.')]);
+    assert.deepEqual(live(), ['run (running)'], 'the meta has no finished:true → running');
+    agent('run2', { finished: false }, [say(NOW - 1000, 'working')]);
     assert.equal(live().length, 2);
     const old = (Date.now() - 7 * 3600000) / 1000;
     fs.utimesSync(path.join(sub, 'agent-run.jsonl'), old, old);
-    fs.utimesSync(path.join(sub, 'agent-wait.jsonl'), old, old);
+    fs.utimesSync(path.join(sub, 'agent-run2.jsonl'), old, old);
     assert.deepEqual(live(), [], 'older than quiet_subagent_stale_h → not counted');
   });
 
@@ -235,6 +248,35 @@ describe('transcriptFacts / assessQuiet', () => {
     ({ tp } = setup(t, [human(NOW - 900000), say(NOW - 890000, 'ジョブの通知を待ちます')]));
     assert.equal(assess(tp, NOW - 1).quiet, true, 'the default pattern is English only');
     assert.equal(assess(tp, NOW - 1, { quiet_waiting_re: '待ち|待って|待つ|waiting' }).quiet, false);
+  });
+
+  test('waiting: after the pause is done the last words are its report — never a reason (any pattern)', (t) => {
+    for (const words of [...PAUSE_REPORTS, 'Waiting for the automatic /clear.']) {
+      const { tp } = setup(t, [human(NOW - 900000), say(NOW - 890000, words)]);
+      const before = shared.assessQuiet({ sid: 'QGSID', pid: LIVE, transcriptPath: tp, sinceMs: NOW - 1, settings: settings({ quiet_waiting_re: JA_WAITING_RE }), nowMs: NOW });
+      assert.equal(before.quiet, false, `the pattern does match: ${words}`);
+      const a = shared.assessQuiet({ sid: 'QGSID', pid: LIVE, transcriptPath: tp, sinceMs: NOW - 1, settings: settings({ quiet_waiting_re: JA_WAITING_RE }), nowMs: NOW, pauseDone: true });
+      assert.equal(a.quiet, true, `${words}: ${a.reasons.join('; ')}`);
+      assert.equal(a.facts.last_words_waiting, 'ignored (pause done)');
+    }
+    // a text-only reply AFTER the pause was done (answering a task notification) is no reason either
+    const { tp } = setup(t, [human(NOW - 900000), say(NOW - 890000, PAUSE_REPORTS[0]), peer(NOW - 40000), say(NOW - 30000, PAUSE_REPORTS[1])]);
+    const a = shared.assessQuiet({ sid: 'QGSID', pid: LIVE, transcriptPath: tp, sinceMs: NOW - 60000, settings: settings({ quiet_waiting_re: JA_WAITING_RE }), nowMs: NOW, pauseDone: true });
+    assert.equal(a.quiet, true, a.reasons.join('; '));
+    assert.equal(a.progressed, false);
+  });
+
+  test('repauseVerdict: at or above the threshold the gap and the human-quiet conditions are skipped; the limit is not', (t) => {
+    const { tp } = setup(t, [human(NOW - 1000)]);
+    const q = settings();
+    const recent = { repause_count: 1, last_repause_at: iso(NOW - 60000) };
+    assert.match(pauseHook.repauseVerdict(recent, q, tp, NOW).why, /last repause 1 min ago/);
+    assert.match(pauseHook.repauseVerdict({}, q, tp, NOW).why, /the human is active/);
+    assert.equal(pauseHook.repauseVerdict(recent, q, tp, NOW, true).ask, true);
+    assert.equal(pauseHook.repauseVerdict({}, q, tp, NOW, true).ask, true);
+    const v = pauseHook.repauseVerdict({ repause_count: 2 }, q, tp, NOW, true);
+    assert.equal(v.ask, false);
+    assert.equal(v.limit, true);
   });
 
   test('transcript is read from its tail: a human prompt before the tail counts as old', (t) => {
@@ -394,8 +436,9 @@ describe('end to end', () => {
     const ctx = path.join(os.tmpdir(), 'claude-ctx-QGSID.json');
     fs.writeFileSync(ctx, JSON.stringify({ used_pct: 99 }));
     t.after(() => { try { fs.unlinkSync(ctx); } catch { /* gone */ } });
+    fs.writeFileSync(ctx, JSON.stringify({ used_pct: 50 }));
     const again = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
-    assert.equal(again.stdout.trim(), '', 'repause-needed also holds back the threshold request');
+    assert.equal(again.stdout.trim(), '', 'below the threshold the repause still waits for the human');
     // the human goes quiet → the next Stop asks once
     fs.writeFileSync(tp, jsonl([human(Date.now() - 900000), say(Date.now() - 890000), peer(Date.now() - 2000), say(Date.now() - 1000)]));
     const later = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
@@ -404,6 +447,54 @@ describe('end to end', () => {
     const st = readState(dir);
     assert.equal(st.repause_count, 1);
     assert.ok(st.last_repause_at);
+  });
+
+  test('repause-needed at or above the threshold: asked at once — the human being active and the gap do not hold it back', (t) => {
+    const { dir, cfg, tp } = makeProject(t, { quiet_human_s: 300, threshold_used_pct: 30 });
+    const ctx = path.join(os.tmpdir(), 'claude-ctx-QGSID.json');
+    t.after(() => { try { fs.unlinkSync(ctx); } catch { /* gone */ } });
+    fs.appendFileSync(tp, jsonl([human(Date.now() - 1000, 'one more thing')]));
+    const voided = () => writeState(dir, { phase: 'repause-needed', reason: 'conversation progressed', repause_count: 1, last_repause_at: new Date(Date.now() - 60000).toISOString(), requested_at: new Date(Date.now() - 60000).toISOString() });
+    voided();
+    fs.writeFileSync(ctx, JSON.stringify({ used_pct: 29 }));
+    let r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    assert.equal(r.stdout.trim(), '', 'below the threshold: waits');
+    assert.match(readLog(dir), /repause waits — last repause 1 min ago < 20 min/);
+    fs.writeFileSync(ctx, JSON.stringify({ used_pct: 31 }));
+    r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    assert.equal(r.json && r.json.decision, 'block', r.stdout + r.stderr);
+    assert.match(r.json.reason, /The pause written earlier is void/);
+    assert.equal(readState(dir).repause_count, 2);
+    assert.match(readLog(dir), /repause requested \(2\/2, used=31% ≥ 30%: gap and human-quiet skipped\)/);
+    voided();
+    r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: true, transcript_path: tp });
+    assert.equal(r.stdout.trim(), '', 'never inside the Stop that follows our own block');
+  });
+
+  test('after the repause limit the Stop is back on the normal decision: threshold request, one per 30 min, count carried', (t) => {
+    const { dir, cfg, tp } = makeProject(t, { quiet_human_s: 300, threshold_used_pct: 30 });
+    const ctx = path.join(os.tmpdir(), 'claude-ctx-QGSID.json');
+    t.after(() => { try { fs.unlinkSync(ctx); } catch { /* gone */ } });
+    fs.appendFileSync(tp, jsonl([human(Date.now() - 1000, 'still talking')]));
+    const limit = (agoMin) => writeState(dir, { phase: 'repause-needed', reason: 'x', repause_count: 2, last_repause_at: new Date(Date.now() - agoMin * 60000).toISOString(), requested_at: new Date(Date.now() - agoMin * 60000).toISOString(), spawned_at: new Date(Date.now() - 1000).toISOString() });
+    limit(40);
+    fs.writeFileSync(ctx, JSON.stringify({ used_pct: 20 }));
+    let r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    assert.equal(r.stdout.trim(), '', 'below the threshold: nothing');
+    assert.equal(readState(dir).phase, 'repause-needed');
+    limit(5);
+    fs.writeFileSync(ctx, JSON.stringify({ used_pct: 99 }));
+    r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    assert.equal(r.stdout.trim(), '', 'the last request is 5 min old: the 30-min rule of the normal path');
+    assert.match(readLog(dir), /after the repause limit, but the last pause request was 5 min ago < 30 min/);
+    limit(40);
+    r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    assert.equal(r.json && r.json.decision, 'block', r.stdout + r.stderr);
+    assert.match(r.json.reason, /Context is at 99% used \(threshold 30%\)/, 'the normal threshold request, not a repause');
+    const st = readState(dir);
+    assert.equal(st.phase, 'pause-requested');
+    assert.equal(st.repause_count, 2, 'carried: a further void does not start a new round of repauses');
+    assert.ok(st.spawned_at, 'the deferral instant is kept (an older handoff still cannot clear)');
   });
 
   test('repause: spaced by quiet_repause_gap_min and bounded by quiet_repause_max (then one notification)', (t) => {
@@ -421,10 +512,76 @@ describe('end to end', () => {
       r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
       assert.equal(r.stdout.trim(), '');
     }
-    assert.match(readLog(dir), /repause waits — repause limit reached \(2\/2\)/);
+    assert.match(readLog(dir), /repause limit reached \(2\/2\) — back to the normal decision/);
     const lines = fs.readFileSync(note, 'utf8').trim().split(/\r?\n/);
     assert.equal(lines.length, 1, 'notified once');
     assert.match(lines[0], /went void 2 time\(s\)/);
+    assert.match(lines[0], /--request-now/);
+  });
+
+  test('incident 2026-11-12: a done pause whose report says "…を待ちます" and a finished "Waiting…" subagent → cleared (Japanese quiet_waiting_re set)', async (t) => {
+    for (const words of PAUSE_REPORTS) {
+      const { dir, cfg, tp } = makeProject(t, {});
+      const { marker, cmd } = markerCmd(t, dir);
+      fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, quiet_idle_s: 0, quiet_human_s: 1, quiet_waiting_re: JA_WAITING_RE, done_command: doneCmd(dir), clear_command: cmd } }));
+      fs.writeFileSync(tp, jsonl([human(Date.now() - 600000), tool(Date.now() - 400000), toolResult(Date.now() - 399000), say(Date.now() - 300000, words)]));
+      const sub = path.join(tp.replace(/\.jsonl$/, ''), 'subagents');
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(sub, 'agent-a6419bb1945304e4b.meta.json'), JSON.stringify({ agentType: 'general-purpose', finished: true }));
+      fs.writeFileSync(path.join(sub, 'agent-a6419bb1945304e4b.jsonl'), jsonl([say(Date.now() - 350000, 'Waiting for the job to finish; I will be notified.')]));
+      writeState(dir, requested());
+      const r = run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+      assert.equal(r.stdout.trim(), '', r.stderr);
+      await waitFor(() => fs.existsSync(marker), { timeoutMs: PROBE_TIMEOUT_MS, message: `not cleared: ${words} — ${readLog(dir)}` });
+      assert.equal(readState(dir).phase, 'clear-spawned');
+      assert.match(readLog(dir), /quiet gate passed after .*"last_words_waiting":"ignored \(pause done\)"/);
+      assert.doesNotMatch(readLog(dir), /clear-deferred: .*(last words|subagent)/);
+    }
+  });
+
+  test('a RUNNING subagent (meta without finished) still defers a done pause; once it finishes the clear goes', async (t) => {
+    const { dir, cfg, tp } = makeProject(t, {});
+    const { marker, cmd } = markerCmd(t, dir);
+    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, quiet_idle_s: 0, quiet_human_s: 1, done_command: doneCmd(dir), clear_command: cmd } }));
+    const sub = path.join(tp.replace(/\.jsonl$/, ''), 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, 'agent-run.meta.json'), JSON.stringify({ agentType: 'general-purpose' }));
+    fs.writeFileSync(path.join(sub, 'agent-run.jsonl'), jsonl([say(Date.now() - 1000, 'working')]));
+    writeState(dir, requested());
+    t.after(() => killWaiter(dir));
+    run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    await waitFor(() => /subagent\(s\) not done: run \(running\)/.test(readState(dir).reason || ''), { timeoutMs: PROBE_TIMEOUT_MS, message: 'running subagent not counted' });
+    assert.ok(!fs.existsSync(marker));
+    fs.writeFileSync(path.join(sub, 'agent-run.meta.json'), JSON.stringify({ agentType: 'general-purpose', finished: true }));
+    await waitFor(() => fs.existsSync(marker), { timeoutMs: PROBE_TIMEOUT_MS, message: 'finished subagent kept the gate shut' });
+  });
+
+  test('done but still deferred → notify_command after quiet_defer_notify_min (sid, reason, elapsed), then every quiet_defer_renotify_min', async (t) => {
+    const { dir, cfg, tp } = makeProject(t, {}, { status: 'busy', statusUpdatedAt: Date.now() });
+    const { marker, cmd } = markerCmd(t, dir);
+    const note = path.join(dir, 'notified.txt');
+    const ns = path.join(dir, 'notify.cjs');
+    fs.writeFileSync(ns, `require('fs').appendFileSync(${JSON.stringify(note)}, process.argv[2] + '\\n');\n`);
+    const conf = (over) => fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: Object.assign({ enabled: true, done_command: doneCmd(dir), clear_command: cmd, quiet_defer_notify_min: 0.01, quiet_defer_renotify_min: 0, notify_command: `${JSON.stringify(process.execPath)} ${JSON.stringify(ns)}` }, over) }));
+    conf({});
+    writeState(dir, requested());
+    t.after(() => killWaiter(dir));
+    run(PAUSE, dir, cfg, { session_id: 'QGSID', stop_hook_active: false, transcript_path: tp });
+    const notes = () => { try { return fs.readFileSync(note, 'utf8').trim().split(/\r?\n/).filter(Boolean); } catch { return []; } };
+    assert.deepEqual(notes(), [], 'nothing before quiet_defer_notify_min');
+    await waitFor(() => notes().length >= 1, { timeoutMs: PROBE_TIMEOUT_MS, message: 'deferral not reported' });
+    assert.match(notes()[0], /autopause \[QGSID\] session QGSID: the pause is done but \/clear has been deferred for \d+ min \(\d+ s\) — status busy/);
+    await waitFor(() => readState(dir).defer_notify_count === 1, { timeoutMs: PROBE_TIMEOUT_MS, message: 'not recorded in the state' });
+    assert.equal(readState(dir).phase, 'clear-deferred', 'the notification does not end the wait');
+    // renotify 0 → no repeat; then switch the repeats on (the waiter re-reads the config every poll)
+    await new Promise((res) => setTimeout(res, 600));
+    assert.equal(notes().length, 1, 'quiet_defer_renotify_min: 0 → once');
+    conf({ quiet_defer_renotify_min: 0.005 });
+    await waitFor(() => notes().length >= 3, { timeoutMs: PROBE_TIMEOUT_MS, message: 'no repeated notification' });
+    assert.ok(!fs.existsSync(marker), 'still not cleared while busy');
+    writeSession(cfg, { status: 'idle', statusUpdatedAt: Date.now() - 1000 });
+    conf({ quiet_idle_s: 0, quiet_human_s: 1 });
+    await waitFor(() => fs.existsSync(marker), { timeoutMs: PROBE_TIMEOUT_MS, message: 'quiet → clear_command not spawned' });
   });
 
   test('never quiet → gives up after quiet_max_wait_min without clearing, notifies', async (t) => {

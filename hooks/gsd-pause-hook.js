@@ -63,8 +63,13 @@
 //       conversation moves on meanwhile (a human prompt or a tool call after
 //       the pause was done) the pause is void: `repause-needed`; a later Stop
 //       blocks with "run the pause again" — only once the human has been quiet
-//       for quiet_human_s, quiet_repause_gap_min after the previous repause and
-//       at most quiet_repause_max times (then one notify_command message).
+//       for quiet_human_s, quiet_repause_gap_min after the previous repause (both
+//       skipped at or above the threshold) and at most quiet_repause_max times
+//       (then one notify_command message and the normal threshold decision).
+//       Done but still deferred after quiet_defer_notify_min: a notify_command
+//       message (session id, reason, elapsed), repeated every quiet_defer_renotify_min.
+//       What the session or a FINISHED subagent said last ("waiting …") never
+//       defers a done pause — only running things do.
 //       A material the gate cannot read is "unknown": logged, notified once,
 //       skipped. A session cleared or closed by hand ends the wait silently. After quiet_max_wait_min the
 //       waiter gives up without clearing (`clear-abandoned`, notify_command).
@@ -481,6 +486,8 @@ function awaitQuiet(jobPath) {
   let lastUnknown = '';
   let unknownNotified = false;
   let highNotified = false;
+  let deferNotifiedMs = 0; // when the last "done but still deferred" message went out
+  let deferNotifyCount = 0;
   for (;;) {
     const state = readJson(sp) || {};
     if (!mine(state)) {
@@ -497,7 +504,8 @@ function awaitQuiet(jobPath) {
     }
     const session = findSession(sid);
     const pid = (session && session.pid) || job.claude_pid;
-    const a = assessQuiet({ sid, pid, transcriptPath: job.transcript_path, sinceMs, settings: q });
+    // pauseDone: this waiter only exists because the pause was found done — the last words are its report.
+    const a = assessQuiet({ sid, pid, transcriptPath: job.transcript_path, sinceMs, settings: q, pauseDone: true });
     const factLine = JSON.stringify(a.facts);
     if (a.gone) {
       writeIfMine({ phase: 'clear-abandoned', reason: a.gone, await_pid: null });
@@ -551,6 +559,17 @@ function awaitQuiet(jobPath) {
       }
       return;
     }
+    // The pause is done and the clear is still held back: say so — first after
+    // quiet_defer_notify_min, then every quiet_defer_renotify_min — instead of waiting in silence.
+    const waitedMs = Date.now() - sinceMs;
+    const dueFirst = deferNotifyCount === 0 && q.deferNotifyMs > 0 && waitedMs >= q.deferNotifyMs;
+    const dueAgain = deferNotifyCount > 0 && q.deferRenotifyMs > 0 && Date.now() - deferNotifiedMs >= q.deferRenotifyMs;
+    if (dueFirst || dueAgain) {
+      deferNotifiedMs = Date.now();
+      deferNotifyCount += 1;
+      writeIfMine({ defer_notified_at: new Date(deferNotifiedMs).toISOString(), defer_notify_count: deferNotifyCount });
+      notify(root, autopause, sid, `⏸ autopause [${sid8(sid)}] session ${sid}: the pause is done but /clear has been deferred for ${Math.round(waitedMs / 60000)} min (${Math.round(waitedMs / 1000)} s) — ${reason}`, log);
+    }
     sleepMs(q.pollMs);
   }
 }
@@ -559,11 +578,16 @@ function awaitQuiet(jobPath) {
  * The repause policy (the pause went void because the conversation moved on):
  * ask again only at a Stop where the human has been quiet for quiet_human_s,
  * at least quiet_repause_gap_min after the previous repause, and at most
- * quiet_repause_max times per pause. Returns { ask: true } or { ask: false, why }.
+ * quiet_repause_max times per pause. `overThreshold` (context used% ≥ the pause
+ * threshold): the gap and the human-quiet conditions are skipped — the pause
+ * cannot wait for a pause in the conversation; the count still bounds it.
+ * Returns { ask: true } or { ask: false, why } (limit: true once the count is
+ * used up — the caller then goes back to the normal threshold decision).
  */
-function repauseVerdict(state, q, transcriptPath, nowMs) {
+function repauseVerdict(state, q, transcriptPath, nowMs, overThreshold = false) {
   const count = Number(state.repause_count) || 0;
   if (count >= q.repauseMax) return { ask: false, why: `repause limit reached (${count}/${q.repauseMax})`, limit: true };
+  if (overThreshold) return { ask: true, over: true };
   const last = Date.parse(state.last_repause_at || '');
   if (Number.isFinite(last) && nowMs - last < q.repauseGapMs) return { ask: false, why: `last repause ${Math.round((nowMs - last) / 60000)} min ago < ${q.repauseGapMs / 60000} min` };
   const tf = transcriptPath ? transcriptFacts(transcriptPath, nowMs) : null;
@@ -594,8 +618,13 @@ function requestPause(ctx, verdict, handoff) {
       allow(undefined);
     }
   }
-  writeJsonAtomic(sp, { phase: 'pause-requested', requested_at: new Date().toISOString(), used: verdict.used, threshold: verdict.threshold });
-  log(`${sid8(sid)} used=${verdict.used}% ≥ ${verdict.threshold}% → requesting pause`);
+  // After a voided pause (repause limit reached) the request keeps the repause count and the
+  // deferral instant: the next void does not start a fresh round of repauses, and a handoff
+  // older than the deferral still cannot clear us.
+  const keep = {};
+  for (const k of ['repause_count', 'last_repause_at', 'repause_limit_notified', 'spawned_at']) if (ctx.carry && ctx.state[k]) keep[k] = ctx.state[k];
+  writeJsonAtomic(sp, Object.assign({ phase: 'pause-requested', requested_at: new Date().toISOString(), used: verdict.used, threshold: verdict.threshold }, keep));
+  log(`${sid8(sid)} used=${verdict.used}% ≥ ${verdict.threshold}% → requesting pause${ctx.carry ? ' (after the repause limit)' : ''}`);
   allow({ decision: 'block', reason: blockReason(verdict.used, verdict.threshold, handoff ? handoff.file : null, { skill: autopause.pause_skill, instructions: autopause.pause_instructions }) });
 }
 
@@ -685,26 +714,37 @@ function main() {
     }
   }
   // The pause went void (the conversation moved on while the clear waited): ask for it again.
-  // Not at every turn: only once the human is quiet, spaced and bounded (repauseVerdict);
-  // until then nothing else happens (no threshold request either) — the session is never cleared.
+  // Below the threshold not at every turn: only once the human is quiet, spaced and bounded
+  // (repauseVerdict). At or above the threshold the gap and the human-quiet conditions are
+  // skipped (the count still bounds it). Once the count is used up the Stop goes back to the
+  // normal decision below — a threshold request at most every REQUEST_TTL_MS, a hand-run pause.
+  let afterRepauseLimit = false;
   if (state.phase === 'repause-needed') {
     if (stopHookActive) { log(`${sid8(sid)} no-op: repause-needed but stop_hook_active`); allow(undefined); }
     const q = quietSettings(autopause);
-    const v = repauseVerdict(state, q, transcriptPath, Date.now());
-    if (!v.ask) {
-      if (v.limit && !state.repause_limit_notified) {
-        writeJsonAtomic(sp, Object.assign({}, state, { repause_limit_notified: new Date().toISOString() }));
-        notify(root, autopause, sid, `⏸ autopause [${sid8(sid)}]: the pause went void ${state.repause_count} time(s) because the conversation kept moving — not asking again; pause by hand (it re-arms) when convenient`, log);
+    const usedNow = readUsedPct(sid);
+    const thresholdNow = resolveThreshold(config);
+    const over = usedNow !== null && usedNow >= thresholdNow;
+    const v = repauseVerdict(state, q, transcriptPath, Date.now(), over);
+    if (v.limit) {
+      afterRepauseLimit = true;
+      if (!state.repause_limit_notified) {
+        state.repause_limit_notified = new Date().toISOString();
+        writeJsonAtomic(sp, state);
+        log(`${sid8(sid)} ${v.why} — back to the normal decision (threshold request, hand-run pause)`);
+        notify(root, autopause, sid, `⏸ autopause [${sid8(sid)}]: the pause went void ${state.repause_count} time(s) because the conversation kept moving — no more repause; it is asked again only at the context threshold (at most every ${REQUEST_TTL_MS / 60000} min). To pause by hand run \`gsd-pause-hook.js --request-now\` first, then the pause`, log);
       }
+    } else if (!v.ask) {
       log(`${sid8(sid)} no-op: repause waits — ${v.why}`);
       allow(undefined);
+    } else {
+      const why = state.reason || 'the conversation moved on after the pause';
+      const count = (Number(state.repause_count) || 0) + 1;
+      const nowIso = new Date().toISOString();
+      writeJsonAtomic(sp, { phase: 'pause-requested', requested_at: nowIso, repause: true, repause_count: count, last_repause_at: nowIso, spawned_at: state.spawned_at || null, used: usedNow, threshold: null });
+      log(`${sid8(sid)} repause requested (${count}/${q.repauseMax}${v.over ? `, used=${usedNow}% ≥ ${thresholdNow}%: gap and human-quiet skipped` : ''}): ${why}`);
+      allow({ decision: 'block', reason: repauseReason(autopause, why) });
     }
-    const why = state.reason || 'the conversation moved on after the pause';
-    const count = (Number(state.repause_count) || 0) + 1;
-    const nowIso = new Date().toISOString();
-    writeJsonAtomic(sp, { phase: 'pause-requested', requested_at: nowIso, repause: true, repause_count: count, last_repause_at: nowIso, spawned_at: state.spawned_at || null, used: readUsedPct(sid), threshold: null });
-    log(`${sid8(sid)} repause requested (${count}/${q.repauseMax}): ${why}`);
-    allow({ decision: 'block', reason: repauseReason(autopause, why) });
   }
 
   const doneCmd = autopause.done_command;
@@ -722,7 +762,18 @@ function main() {
   const verdict = decide({ stopHookActive, state, handoff, used, threshold, nowMs: Date.now(), floorMs });
 
   if (verdict.kind === 'spawn-clear') spawnClear(ctx, handoff, session, floorMs);
-  if (verdict.kind === 'request') requestPause(ctx, verdict, handoff);
+  if (verdict.kind === 'request') {
+    if (afterRepauseLimit) {
+      // The normal rule "one request per REQUEST_TTL_MS", counted from the last (re)pause request.
+      const lastAsk = Math.max(Date.parse(state.requested_at || '') || 0, Date.parse(state.last_repause_at || '') || 0);
+      if (lastAsk && Date.now() - lastAsk < REQUEST_TTL_MS) {
+        log(`${sid8(sid)} no-op: used=${verdict.used}% ≥ ${verdict.threshold}% after the repause limit, but the last pause request was ${Math.round((Date.now() - lastAsk) / 60000)} min ago < ${REQUEST_TTL_MS / 60000} min`);
+        allow(undefined);
+      }
+      ctx.carry = true;
+    }
+    requestPause(ctx, verdict, handoff);
+  }
   // verdict.kind === 'none'
   // Only the interesting no-ops are logged; "below threshold" every turn would drown the log.
   if (!/^used=/.test(verdict.reason)) log(`${sid8(sid)} no-op: ${verdict.reason}`);
