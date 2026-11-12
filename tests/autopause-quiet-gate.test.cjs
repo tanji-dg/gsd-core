@@ -424,8 +424,8 @@ describe('non-human input (peer, task-notification, injections)', () => {
   test('non-human turn: git -C/-c, Agent, sed -i, tee, redirects, MCP update void; /dev/null and 2>&1 do not', (t) => {
     const bash = (c) => toolN(NOW - 90000, 'Bash', { command: c });
     const run = (call, over) => facts([human(PAUSE_DONE - 5000), peerMeta(NOW - 100000), call], PAUSE_DONE, t, over).progressed;
-    for (const c of ['git -C .planning commit -m x', 'git -c user.name=a commit -m x', 'git -C .planning push', 'sed -i s/a/b/ f', 'echo x | tee f', 'echo x > f', 'echo x >> f', 'mv a b', 'gh pr create -t x']) assert.equal(run(bash(c)), true, c);
-    for (const c of ['ls > /dev/null', 'ls 2>&1', 'ls 2>&1 | head', 'git log', 'cat f']) assert.equal(run(bash(c)), false, c);
+    for (const c of ['git -C .planning commit -m x', 'git -c user.name=a commit -m x', 'git -C .planning push', 'sed -i s/a/b/ f', 'echo x | tee f', 'echo x > f', 'echo x >> f', 'mv a b', 'gh pr create -t x', 'git add -A', 'git --git-dir=/x/.git commit -m y', 'perl -pi -e s/a/b/ f', 'touch f', 'curl -o f http://x', 'python3 -c "open(\'f\',\'w\').write(1)"']) assert.equal(run(bash(c)), true, c);
+    for (const c of ['ls > /dev/null', 'ls 2>&1', 'ls 2>&1 | head', 'git log', 'cat f', 'git branch', 'git branch -a', 'curl http://x', 'python3 -c "print(1)"']) assert.equal(run(bash(c)), false, c);
     assert.equal(run(toolN(NOW - 90000, 'Agent')), true);
     assert.equal(run(toolN(NOW - 90000, 'Agent'), { quiet_ignore_subagents: true }), true);
     assert.equal(run(toolN(NOW - 90000, 'mcp__claude_ai_Claude_Docs__update')), true);

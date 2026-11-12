@@ -219,7 +219,7 @@ like a human turn's call and voids the pause: a tool named in `quiet_nonhuman_vo
 `create|update|batch|delete|write|set` tools, `Artifact`, `ArtifactData`), or a Bash command matching
 `quiet_nonhuman_void_bash_re` (default: state-changing `git` incl. `git -C dir` / `git -c k=v`, `sed -i`, `tee`,
 `>`/`>>` redirects other than `/dev/null` and fd duplication, `mv|rm|cp|install`, `gh pr|issue|release`
-create/merge/edit/close; a false positive only stops the clear). An invalid regular expression is logged once
+create/merge/edit/close; a false positive only stops the clear). The default covers representative writes only and is not complete (most writes done inside a script do not match); a false positive only stops the clear. An invalid regular expression is logged once
 (`gsd-autopause.log`) and ignored. So a done pause survives peer messages and
 subagent completions that the session merely answers. A human prompt after the pause still voids it, and
 so do tool calls in a human turn. Read-only work (Read, SendMessage, ...) does not void it. Set `quiet_ignore_nonhuman_input: false` for
