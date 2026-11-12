@@ -156,7 +156,8 @@ describe('transcriptFacts / assessQuiet', () => {
     assert.equal(f.lastHumanMs, NOW - 900000);
     assert.equal(f.lastPromptMs, NOW - 800000);
     assert.equal(f.queued, 1);
-    assert.equal(f.toolUseSince, 1);
+    assert.equal(f.toolUseSince, 0); // the tool call answers a non-human (peer) prompt
+    assert.equal(f.nonhumanToolUseSince, 1);
     assert.equal(f.humanSince, 0);
     assert.equal(shared.transcriptFacts(path.join(os.tmpdir(), 'nope-none.jsonl'), 0), null);
   });
@@ -337,6 +338,70 @@ describe('transcriptFacts / assessQuiet', () => {
     t.after(() => { process.env.PATH = prev; });
     assert.deepEqual(shared.liveToolChildren(4242, settings()).map((k) => k.pid), [11, 14]);
     assert.deepEqual(shared.liveToolChildren(4242, settings({ quiet_child_ignore: 'resident\\.log' })).map((k) => k.pid), [11]);
+  });
+});
+
+describe('non-human input (peer, task-notification, injections)', () => {
+  const peerMeta = (ms) => ({ type: 'user', timestamp: iso(ms), isMeta: true, origin: { kind: 'peer', from: 'bridge:x', body: 'hi' }, message: { role: 'user', content: 'Another Claude session sent a message: <cross-session-message from="bridge:x">hi</cross-session-message>' } });
+  const taskNote = (ms) => ({ type: 'user', timestamp: iso(ms), origin: { kind: 'task-notification', producer: 'session-task' }, message: { role: 'user', content: '<task-notification><task-id>a1</task-id></task-notification>' } });
+  const reminderOnly = (ms) => ({ type: 'user', timestamp: iso(ms), origin: { kind: 'human' }, message: { role: 'user', content: '<system-reminder>\nnote\n</system-reminder>' } });
+  const csm = (ms) => ({ type: 'user', timestamp: iso(ms), isMeta: true, message: { role: 'user', content: '[csm] cloud session message' } });
+  const stopFeedback = (ms) => ({ type: 'user', timestamp: iso(ms), isMeta: true, message: { role: 'user', content: 'Stop hook feedback: [gsd-pause-hook] run the pause again' } });
+  const settings = (over) => shared.quietSettings(shared.readAutopauseConfig('', { autopause: Object.assign({ quiet_checks: 'human,progress' }, over || {}) }));
+  const facts = (lines, since, t, over) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-ap-nh-'));
+    t.after(() => cleanup(d));
+    const tp = path.join(d, 'x.jsonl');
+    fs.writeFileSync(tp, jsonl(lines));
+    return shared.assessQuiet({ sid: 'S', pid: null, transcriptPath: tp, sinceMs: since, settings: settings(over), nowMs: NOW });
+  };
+  const PAUSE_DONE = NOW - 600000;
+
+  test('a human prompt after the pause: progressed, and human not quiet', (t) => {
+    const a = facts([human(PAUSE_DONE - 1000), say(PAUSE_DONE - 500), human(NOW - 100000), tool(NOW - 90000), say(NOW - 80000)], PAUSE_DONE, t);
+    assert.equal(a.progressed, true);
+    assert.equal(a.facts.human_since, 1);
+    assert.ok(a.reasons.some((r) => /human's last input/.test(r)));
+  });
+
+  for (const [name, mk] of [['peer message', peerMeta], ['task-notification', taskNote], ['system-reminder-only line', reminderOnly], ['csm injection', csm]]) {
+    test(`${name} answered with tool calls: not progress, the human stays quiet`, (t) => {
+      const a = facts([human(PAUSE_DONE - 9000000), say(PAUSE_DONE - 8990000), mk(NOW - 100000), tool(NOW - 90000), toolResult(NOW - 85000), tool(NOW - 80000), say(NOW - 70000)], PAUSE_DONE, t);
+      assert.equal(a.progressed, false, a.reasons.join('; '));
+      assert.equal(a.quiet, true, a.reasons.join('; '));
+      assert.match(a.facts.nonhuman_since, /2 tool call/);
+    });
+  }
+
+  test('the reply to a peer message does not extend the human check; the reply to a human does', (t) => {
+    // human input 400 s ago (quiet_human_s 300), peer answered 10 s ago
+    const quiet = facts([human(NOW - 400000), say(NOW - 390000), peerMeta(NOW - 20000), say(NOW - 10000, 'noted')], NOW - 1000, t);
+    assert.equal(quiet.quiet, true, quiet.reasons.join('; '));
+    const busy = facts([human(NOW - 400000), say(NOW - 10000, 'reply')], NOW - 1000, t);
+    assert.equal(busy.quiet, false);
+    assert.match(busy.reasons.join(';'), /or its reply/);
+  });
+
+  test('a human turn after a peer message still counts; text-only replies do not void', (t) => {
+    const a = facts([peerMeta(PAUSE_DONE + 1000), say(PAUSE_DONE + 2000, 'noted'), human(NOW - 100000), tool(NOW - 90000)], PAUSE_DONE, t);
+    assert.equal(a.progressed, true);
+    assert.equal(a.facts.tool_use_since, 1);
+    const b = facts([peerMeta(PAUSE_DONE + 1000), say(PAUSE_DONE + 2000, 'noted')], PAUSE_DONE, t);
+    assert.equal(b.progressed, false);
+  });
+
+  test('the pause hook\'s own Stop feedback does not start a non-human turn', (t) => {
+    const a = facts([human(PAUSE_DONE - 1000), stopFeedback(PAUSE_DONE + 1000), tool(PAUSE_DONE + 2000)], PAUSE_DONE, t);
+    assert.equal(a.progressed, true);
+  });
+
+  test('quiet_ignore_nonhuman_input: false keeps the old behaviour', (t) => {
+    const lines = [human(PAUSE_DONE - 400000), say(PAUSE_DONE - 390000), taskNote(NOW - 100000), tool(NOW - 90000), say(NOW - 10000)];
+    const off = facts(lines, PAUSE_DONE, t, { quiet_ignore_nonhuman_input: false });
+    assert.equal(off.progressed, true);
+    const on = facts(lines, PAUSE_DONE, t, { quiet_ignore_nonhuman_input: true });
+    assert.equal(on.progressed, false);
+    assert.equal(shared.AUTOPAUSE_DEFAULTS.quiet_ignore_nonhuman_input, true);
   });
 });
 

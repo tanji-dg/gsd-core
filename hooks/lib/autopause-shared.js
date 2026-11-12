@@ -64,6 +64,11 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   quiet_checks: 'status,children,subagents,human,queue,progress,waiting',
   quiet_idle_s: 60,
   quiet_human_s: 300,
+  // true = input that is not a human's (peer / cross-session messages, task-notifications,
+  // SubagentHandback, autopause / csm injections, system-reminder-only lines) is not counted as
+  // human activity, and the turns that answer it are not "the conversation moved on".
+  // false = the old behaviour (the human check counts the replies to it; progress counts its tool calls).
+  quiet_ignore_nonhuman_input: true,
   quiet_poll_s: 60,
   quiet_max_wait_min: 120,
   quiet_subagent_stale_h: 6,
@@ -416,6 +421,7 @@ function quietSettings(autopause) {
     checks,
     idleMs: Number(a.quiet_idle_s) * 1000,
     humanMs: Number(a.quiet_human_s) * 1000,
+    ignoreNonhumanInput: a.quiet_ignore_nonhuman_input !== false,
     pollMs: pollEnv > 0 ? pollEnv : Math.max(1, Number(a.quiet_poll_s)) * 1000,
     maxWaitMs: Number(a.quiet_max_wait_min) * 60000,
     subagentStaleMs: Number(a.quiet_subagent_stale_h) * 3600000,
@@ -454,6 +460,37 @@ function isToolResultOnly(content) {
   return Array.isArray(content) && content.length > 0 && content.every((c) => c && c.type === 'tool_result');
 }
 
+function entryText(content) {
+  if (typeof content === 'string') return content;
+  return Array.isArray(content) ? content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('\n') : '';
+}
+
+// Text that only the harness / another process injected: a peer message, a task notification
+// (SubagentHandback), a csm message, a bare system-reminder.
+const INJECTED_TEXT_RE = /^\s*(?:<cross-session-message\b|Another Claude session sent a message|<task-notification\b|\[csm\]|<system-reminder>)/;
+
+/**
+ * Who started a user entry: 'human' | 'nonhuman' | null (null = does not change who the current
+ * turn belongs to: tool results, skill bodies, local-command echoes, the Stop-hook feedback of
+ * the pause itself — those continue the turn they are part of).
+ *  - origin.kind other than 'human' (peer, task-notification, ...) is nonhuman;
+ *  - origin.kind 'human' whose text is only <system-reminder> blocks is nonhuman;
+ *  - no origin (or a meta entry): nonhuman only when the text is a known injection.
+ */
+function inputKind(o) {
+  const c = o.message && o.message.content;
+  if (isToolResultOnly(c)) return null;
+  const kind = o.origin && o.origin.kind;
+  const text = entryText(c);
+  if (kind && kind !== 'human') return 'nonhuman';
+  if (kind === 'human') {
+    const rest = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+    return rest ? 'human' : 'nonhuman';
+  }
+  if (INJECTED_TEXT_RE.test(text)) return 'nonhuman';
+  return null;
+}
+
 /**
  * Facts from a session transcript (.jsonl), relative to `sinceMs`:
  *   lastHumanMs     the last user entry with origin.kind == 'human'
@@ -461,7 +498,9 @@ function isToolResultOnly(content) {
  *   lastAssistantMs the last assistant entry
  *   queued          enqueue − dequeue − remove of queue-operation entries (≥ 0)
  *   humanSince      human prompts after sinceMs
- *   toolUseSince    assistant tool_use blocks after sinceMs
+ *   toolUseSince    assistant tool_use blocks after sinceMs (not those answering non-human input, see ignoreNonhuman)
+ *   nonhumanToolUseSince  ... those answering non-human input (peer, task-notification, ...)
+ *   lastHumanReplyMs the last assistant entry of a turn the human started (or an unattributed one)
  *   promptsSince    turn-starting user entries after sinceMs
  * null when the file cannot be read.
  */
@@ -479,11 +518,12 @@ function readTail(p, bytes) {
   } finally { fs.closeSync(fd); }
 }
 
-function transcriptFacts(tp, sinceMs) {
+function transcriptFacts(tp, sinceMs, ignoreNonhuman = true) {
   let text;
   let tailOnly = false;
   try { ({ text, tailOnly } = readTail(tp, TRANSCRIPT_TAIL_BYTES)); } catch (e) { return null; }
-  const f = { lastHumanMs: null, lastPromptMs: null, lastAssistantMs: null, lastAssistantText: '', queued: 0, humanSince: 0, toolUseSince: 0, promptsSince: 0, tailOnly };
+  const f = { lastHumanMs: null, lastPromptMs: null, lastAssistantMs: null, lastAssistantText: '', queued: 0, humanSince: 0, toolUseSince: 0, nonhumanToolUseSince: 0, nonhumanPromptsSince: 0, lastHumanReplyMs: null, promptsSince: 0, tailOnly };
+  let turn = 'human'; // who the current turn belongs to; unknown before the first entry counts as the old behaviour
   const since = Number.isFinite(sinceMs) ? sinceMs : Infinity;
   for (const line of text.split('\n')) {
     if (!line || line[0] !== '{') continue;
@@ -496,17 +536,34 @@ function transcriptFacts(tp, sinceMs) {
       continue;
     }
     if (o.isSidechain) continue;
-    if (o.type === 'user' && t !== null && !o.isMeta && !isToolResultOnly(o.message && o.message.content)) {
-      const human = !!(o.origin && o.origin.kind === 'human');
-      f.lastPromptMs = t;
-      if (human) f.lastHumanMs = t;
-      if (t > since) { f.promptsSince += 1; if (human) f.humanSince += 1; }
+    if (o.type === 'user' && t !== null) {
+      const ik = ignoreNonhuman ? inputKind(o) : null;
+      if (ik === 'nonhuman') {
+        turn = 'nonhuman';
+        if (t > since) f.nonhumanPromptsSince += 1;
+        if (o.isMeta) continue;
+      } else if (!o.isMeta && !isToolResultOnly(o.message && o.message.content)) {
+        turn = 'human';
+      } else continue;
+      if (turn === 'human') {
+        const human = !!(o.origin && o.origin.kind === 'human');
+        f.lastPromptMs = t;
+        if (human) f.lastHumanMs = t;
+        if (t > since) { f.promptsSince += 1; if (human) f.humanSince += 1; }
+      } else {
+        f.lastPromptMs = t;
+        if (t > since) f.promptsSince += 1;
+      }
     } else if (o.type === 'assistant' && t !== null) {
       f.lastAssistantMs = t;
+      if (turn === 'human') f.lastHumanReplyMs = t;
       const c = o.message && o.message.content;
       const txt = Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n').trim() : (typeof c === 'string' ? c.trim() : '');
       if (txt) f.lastAssistantText = txt;
-      if (t > since && Array.isArray(c)) f.toolUseSince += c.filter((b) => b && b.type === 'tool_use').length;
+      if (t > since && Array.isArray(c)) {
+        const n = c.filter((b) => b && b.type === 'tool_use').length;
+        if (turn === 'nonhuman') f.nonhumanToolUseSince += n; else f.toolUseSince += n;
+      }
     }
   }
   return f;
@@ -600,7 +657,7 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
   const facts = {};
   let gone = '';
   const on = (c) => s.checks.has(c);
-  const tf = transcriptPath ? transcriptFacts(transcriptPath, sinceMs) : null;
+  const tf = transcriptPath ? transcriptFacts(transcriptPath, sinceMs, s.ignoreNonhumanInput) : null;
   const tfChecks = ['human', 'queue', 'progress', 'waiting'].filter(on);
   if (tfChecks.length && !tf) unknown.push(`${tfChecks.join('/')}: transcript ${transcriptPath ? `unreadable (${transcriptPath})` : 'path unknown'}`);
   let progressed = false;
@@ -609,6 +666,7 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
     facts.queued = tf.queued;
     facts.tool_use_since = tf.toolUseSince;
     facts.human_since = tf.humanSince;
+    if (tf.nonhumanToolUseSince || tf.nonhumanPromptsSince) facts.nonhuman_since = `${tf.nonhumanPromptsSince} input(s), ${tf.nonhumanToolUseSince} tool call(s) answering them`;
     if (on('progress') && (tf.toolUseSince > 0 || tf.humanSince > 0)) {
       progressed = true;
       reasons.push(`conversation progressed after the pause was done (${tf.humanSince} human prompt(s), ${tf.toolUseSince} tool call(s))`);
@@ -617,8 +675,10 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
     if (on('human') && tf.lastHumanMs !== null) {
       // The reply to the human's last input may still be being read: when the
       // last turn was that reply, count from its end too.
-      const lastTurnIsReply = !(tf.lastPromptMs > tf.lastHumanMs);
-      const ref = lastTurnIsReply ? Math.max(tf.lastHumanMs, tf.lastAssistantMs || 0) : tf.lastHumanMs;
+      // Replies to non-human input (peer messages, task-notifications) do not extend it.
+      const replyMs = s.ignoreNonhumanInput ? (tf.lastHumanReplyMs || 0) : (tf.lastAssistantMs || 0);
+      const lastTurnIsReply = s.ignoreNonhumanInput ? replyMs > tf.lastHumanMs : !(tf.lastPromptMs > tf.lastHumanMs);
+      const ref = lastTurnIsReply ? Math.max(tf.lastHumanMs, replyMs) : tf.lastHumanMs;
       if (nowMs - ref < s.humanMs) reasons.push(`${Math.round((nowMs - ref) / 1000)} s since the human's last input${lastTurnIsReply ? ' or its reply' : ''} < ${s.humanMs / 1000} s`);
     }
     if (on('waiting') && tf.lastAssistantText && s.waitingRe.test(tf.lastAssistantText)) {

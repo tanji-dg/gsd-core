@@ -594,6 +594,11 @@ const capabilities = {
         "default": 300,
         "description": "Quiet gate: seconds since the human's last prompt (or the end of its reply when that is the last turn)."
       },
+      "autopause.quiet_ignore_nonhuman_input": {
+        "type": "boolean",
+        "default": true,
+        "description": "Quiet gate: true = input that is not a human's (peer / cross-session messages, task-notifications and SubagentHandback, autopause / csm injections, system-reminder-only lines) does not count as the human's activity (the human check ignores the replies to it) and the tool calls that answer it do not void the pause (progress). false = the old behaviour (replies to such input extend the human check; every tool call after the pause voids it)."
+      },
       "autopause.quiet_poll_s": {
         "type": "number",
         "default": 60,
@@ -5301,6 +5306,7 @@ const configKeys = {
   "autopause.quiet_ignore_children": "autopause",
   "autopause.quiet_idle_s": "autopause",
   "autopause.quiet_human_s": "autopause",
+  "autopause.quiet_ignore_nonhuman_input": "autopause",
   "autopause.quiet_poll_s": "autopause",
   "autopause.quiet_max_wait_min": "autopause",
   "autopause.quiet_subagent_stale_h": "autopause",
@@ -5567,6 +5573,12 @@ const configSchema = {
     "type": "number",
     "default": 300,
     "description": "Quiet gate: seconds since the human's last prompt (or the end of its reply when that is the last turn)."
+  },
+  "autopause.quiet_ignore_nonhuman_input": {
+    "owner": "autopause",
+    "type": "boolean",
+    "default": true,
+    "description": "Quiet gate: true = input that is not a human's (peer / cross-session messages, task-notifications and SubagentHandback, autopause / csm injections, system-reminder-only lines) does not count as the human's activity (the human check ignores the replies to it) and the tool calls that answer it do not void the pause (progress). false = the old behaviour (replies to such input extend the human check; every tool call after the pause voids it)."
   },
   "autopause.quiet_poll_s": {
     "owner": "autopause",
