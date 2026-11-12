@@ -61,7 +61,7 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   resume_prompt: '',
   // Quiet gate: after the pause is done, wait until the session is inactive before /clear.
   quiet_gate: true,
-  quiet_checks: 'status,children,subagents,human,queue,progress',
+  quiet_checks: 'status,children,subagents,human,queue,progress,waiting',
   quiet_idle_s: 60,
   quiet_human_s: 300,
   quiet_poll_s: 60,
@@ -70,10 +70,16 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   quiet_high_used_pct: 0,
   quiet_child_match: 'shell-snapshots',
   quiet_child_ignore: '',
+  // Last words that mean "still waiting for something" (a subagent's, or the session's own).
+  quiet_waiting_re: '^(waiting\\b|still waiting\\b|i will wait\\b)',
+  // Repause (the conversation moved on after the pause): at most this many per pause, this far
+  // apart, and only at a Stop where the human has been quiet for quiet_human_s.
+  quiet_repause_max: 2,
+  quiet_repause_gap_min: 20,
 });
 
 const DEFAULT_RESUME_PROMPT = 'Resume from the injected handoff: start from its next action.';
-const QUIET_CHECKS_ALL = Object.freeze(['status', 'children', 'subagents', 'human', 'queue', 'progress']);
+const QUIET_CHECKS_ALL = Object.freeze(['status', 'children', 'subagents', 'human', 'queue', 'progress', 'waiting']);
 
 const DEFAULT_PAUSE_SKILL = 'gsd-pause-work';
 
@@ -105,7 +111,7 @@ function sid8(s) { return String(s || '').slice(0, 8); }
 
 function toPosix(p) { return p.replace(/\\/g, '/'); }
 
-/** Claude Code's config root — CLAUDE_CONFIG_DIR when set and non-blank, else
+/** The host's config root — CLAUDE_CONFIG_DIR when set and non-blank, else
  *  ~/.claude (the same rule as gsd-ensure-canonical-path.js resolveConfigDir). */
 function claudeHome() {
   const envDir = process.env.CLAUDE_CONFIG_DIR;
@@ -145,40 +151,91 @@ function hasProjectConfig(dir) {
   try { return fs.statSync(path.join(dir, '.planning', 'config.json')).isFile(); } catch (e) { return false; }
 }
 
+function gitToplevel(dir) {
+  const r = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: GIT_PROBE_TIMEOUT_MS, env: readOnlyGitEnv(process.env) });
+  if (r.error || r.status !== 0) return null;
+  const t = String(r.stdout || '').trim();
+  return t ? path.resolve(t) : null;
+}
+
+function isInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 /**
  * The project root a hook acts on. A hook's `cwd` is the session's CURRENT
- * directory, which drifts (`cd .planning`, a subdirectory, a worktree) — reading
- * `<cwd>/.planning/config.json` then silently disables autopause. Order:
- * CLAUDE_PROJECT_DIR when it holds .planning/config.json; else the nearest
- * ancestor of cwd (cwd included) that does; else cwd itself (found: false).
- * Returns { root, how, found }.
+ * directory, which drifts (`cd .planning`, a subdirectory) — reading
+ * `<cwd>/.planning/config.json` then silently disables autopause. The walk
+ * from cwd up to the nearest directory holding .planning/config.json is
+ * BOUNDED, so a session never picks up an enclosing project's config:
+ *  - CLAUDE_PROJECT_DIR set, cwd inside it → walk cwd … CLAUDE_PROJECT_DIR (never above);
+ *  - CLAUDE_PROJECT_DIR set, cwd outside it → CLAUDE_PROJECT_DIR only;
+ *  - no CLAUDE_PROJECT_DIR → walk cwd … the git toplevel of cwd (when that
+ *    toplevel is itself a `.planning` repository, the toplevel of its parent);
+ *    outside git, cwd and — when cwd is inside a `.planning` directory — the
+ *    directory holding it. $HOME is a candidate only when it is cwd itself.
+ * Returns { root, how, found } (found: false → root = cwd).
  */
 function resolveProjectRoot(cwd, env = process.env) {
-  const pd = env && typeof env.CLAUDE_PROJECT_DIR === 'string' ? env.CLAUDE_PROJECT_DIR.trim() : '';
-  if (pd && hasProjectConfig(path.resolve(pd))) return { root: path.resolve(pd), how: 'CLAUDE_PROJECT_DIR', found: true };
   const start = path.resolve(cwd || process.cwd());
-  for (let d = start, i = 0; i < 128; i += 1) {
-    if (hasProjectConfig(d)) return { root: d, how: d === start ? 'cwd' : `ancestor of cwd (${start})`, found: true };
-    const up = path.dirname(d);
-    if (up === d) break;
-    d = up;
+  const home = path.resolve((env && env.HOME) || os.homedir());
+  const pdRaw = env && typeof env.CLAUDE_PROJECT_DIR === 'string' ? env.CLAUDE_PROJECT_DIR.trim() : '';
+  const pd = pdRaw ? path.resolve(pdRaw) : '';
+  const walk = (stop, how) => {
+    for (let d = start, i = 0; i < 128; i += 1) {
+      if ((d !== home || d === start) && hasProjectConfig(d)) return { root: d, how: d === start ? 'cwd' : `${how} (cwd ${start})`, found: true };
+      if (d === stop) break;
+      const up = path.dirname(d);
+      if (up === d) break;
+      d = up;
+    }
+    return null;
+  };
+  if (pd) {
+    if (isInside(start, pd)) return walk(pd, 'ancestor of cwd within CLAUDE_PROJECT_DIR') || { root: start, how: 'no .planning/config.json between cwd and CLAUDE_PROJECT_DIR', found: false };
+    if (hasProjectConfig(pd)) return { root: pd, how: 'CLAUDE_PROJECT_DIR (cwd outside it)', found: true };
+    return { root: start, how: 'cwd outside CLAUDE_PROJECT_DIR, no config there', found: false };
   }
-  return { root: start, how: 'cwd (no .planning/config.json found)', found: false };
+  let stop = gitToplevel(start);
+  if (stop && path.basename(stop) === '.planning') stop = gitToplevel(path.dirname(stop)) || path.dirname(stop);
+  if (!stop) {
+    const parts = start.split(path.sep);
+    const i = parts.lastIndexOf('.planning');
+    stop = i > 0 ? parts.slice(0, i).join(path.sep) || path.sep : start;
+  }
+  if (!isInside(start, stop)) stop = start;
+  return walk(stop, 'ancestor of cwd within its repository') || { root: start, how: 'cwd (no .planning/config.json up to the repository root)', found: false };
 }
 
 /**
  * One log line when a project HAS .planning/config.json but autopause is off —
  * written to <config>/logs/gsd-autopause.log (never into the project), once per
- * (session, root, reason) so a disabled project does not log every turn.
+ * (hook, session, root, reason): the keys seen are kept, bounded, in
+ * <config>/logs/gsd-autopause-seen.json (no per-session files left in tmp).
  */
 function logDisabledOnce(hookName, sid, cwd, resolved, reason) {
   if (!resolved || !resolved.found) return false;
   const key = `${hookName}|${sid}|${resolved.root}|${reason}`;
-  const marker = path.join(os.tmpdir(), `gsd-autopause-off-${String(sid || 'nosid').replace(/[^A-Za-z0-9._-]+/g, '_')}-${hookName}`);
-  try { if (fs.readFileSync(marker, 'utf8') === key) return false; } catch (e) { /* first time */ }
-  try { fs.writeFileSync(marker, key, 'utf8'); } catch (e) { /* best effort */ }
+  const seenPath = path.join(claudeHome(), 'logs', 'gsd-autopause-seen.json');
+  const seen = readJson(seenPath);
+  const keys = Array.isArray(seen) ? seen.filter((k) => typeof k === 'string') : [];
+  if (keys.includes(key)) return false;
+  try { writeJsonAtomic(seenPath, keys.concat([key]).slice(-200)); } catch (e) { /* best effort */ }
   makeLogger(path.join(claudeHome(), 'logs', 'gsd-autopause.log'))(`${hookName} ${sid8(sid)} ${reason}: root=${resolved.root} (${resolved.how}) cwd=${cwd} config=${path.join(resolved.root, '.planning', 'config.json')}`);
   return true;
+}
+
+/**
+ * Run a notify command with one message. The message (which carries strings
+ * from outside: transcript paths, status values, ids) is passed as "$1" and as
+ * GSD_PAUSE_MESSAGE — never spliced into the shell text, so `$(…)`, backticks
+ * and `$VAR` in it are not expanded. Returns the spawnSync result.
+ */
+function runNotify(cmd, msg, { cwd, env, timeoutMs = 20000 } = {}) {
+  const e = Object.assign({}, env || process.env, { GSD_PAUSE_MESSAGE: msg });
+  if (process.platform === 'win32') return spawnSync(cmd, { cwd, shell: true, encoding: 'utf8', timeout: timeoutMs, env: e, windowsHide: true });
+  return spawnSync('/bin/sh', ['-c', `${cmd} "$1"`, 'gsd-notify', msg], { cwd, encoding: 'utf8', timeout: timeoutMs, env: e });
 }
 
 // ---------------------------------------------------------------------------
@@ -333,9 +390,10 @@ function findGsdTools() {
 // quiet gate (is the session inactive enough to /clear?)
 // ---------------------------------------------------------------------------
 
-function safeRegExp(src, fallback) {
+function safeRegExp(src, fallback, flags = '') {
   if (!src) return fallback;
-  try { return new RegExp(src); } catch (e) { return fallback; }
+  // allow-adhoc-regex-escape: the value IS a regular expression the project configures (quiet_* patterns)
+  try { return new RegExp(src, flags); } catch (e) { return fallback; }
 }
 
 /** The quiet-gate settings from an autopause view (readAutopauseConfig). */
@@ -355,6 +413,9 @@ function quietSettings(autopause) {
     highUsedPct: Number(a.quiet_high_used_pct) || 0,
     childMatch: safeRegExp(a.quiet_child_match, /shell-snapshots/),
     childIgnore: safeRegExp(a.quiet_child_ignore, null),
+    waitingRe: safeRegExp(a.quiet_waiting_re, null, 'i') || safeRegExp(AUTOPAUSE_DEFAULTS.quiet_waiting_re, /^waiting\b/i, 'i'),
+    repauseMax: Number(a.quiet_repause_max),
+    repauseGapMs: Number(a.quiet_repause_gap_min) * 60000,
   };
 }
 
@@ -366,7 +427,10 @@ function resumePrompt(autopause) {
   return DEFAULT_RESUME_PROMPT;
 }
 
-const TRANSCRIPT_MAX_BYTES = 256 * 1024 * 1024;
+// The transcript is read from its END: the facts the gate needs are recent. A
+// human prompt older than the tail is reported as "older than the tail" (null
+// with tailOnly), which the human check treats as quiet. Test seam: env.
+const TRANSCRIPT_TAIL_BYTES = Number(process.env.GSD_AUTOPAUSE_TAIL_BYTES) > 0 ? Number(process.env.GSD_AUTOPAUSE_TAIL_BYTES) : 8 * 1024 * 1024;
 
 function entryMs(o) {
   const t = Date.parse((o && o.timestamp) || '');
@@ -378,7 +442,7 @@ function isToolResultOnly(content) {
 }
 
 /**
- * Facts from a Claude Code transcript (.jsonl), relative to `sinceMs`:
+ * Facts from a session transcript (.jsonl), relative to `sinceMs`:
  *   lastHumanMs     the last user entry with origin.kind == 'human'
  *   lastPromptMs    the last user entry that starts a turn (human or not; not meta, not a tool result)
  *   lastAssistantMs the last assistant entry
@@ -388,14 +452,25 @@ function isToolResultOnly(content) {
  *   promptsSince    turn-starting user entries after sinceMs
  * null when the file cannot be read.
  */
+function readTail(p, bytes) {
+  const st = fs.statSync(p);
+  if (!st.isFile()) throw new Error('not a file');
+  const len = Math.min(st.size, bytes);
+  const fd = fs.openSync(p, 'r');
+  try {
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    let text = buf.toString('utf8');
+    if (len < st.size) text = text.slice(text.indexOf('\n') + 1); // drop the cut first line
+    return { text, tailOnly: len < st.size };
+  } finally { fs.closeSync(fd); }
+}
+
 function transcriptFacts(tp, sinceMs) {
   let text;
-  try {
-    const st = fs.statSync(tp);
-    if (!st.isFile() || st.size > TRANSCRIPT_MAX_BYTES) return null;
-    text = fs.readFileSync(tp, 'utf8');
-  } catch (e) { return null; }
-  const f = { lastHumanMs: null, lastPromptMs: null, lastAssistantMs: null, queued: 0, humanSince: 0, toolUseSince: 0, promptsSince: 0 };
+  let tailOnly = false;
+  try { ({ text, tailOnly } = readTail(tp, TRANSCRIPT_TAIL_BYTES)); } catch (e) { return null; }
+  const f = { lastHumanMs: null, lastPromptMs: null, lastAssistantMs: null, lastAssistantText: '', queued: 0, humanSince: 0, toolUseSince: 0, promptsSince: 0, tailOnly };
   const since = Number.isFinite(sinceMs) ? sinceMs : Infinity;
   for (const line of text.split('\n')) {
     if (!line || line[0] !== '{') continue;
@@ -415,10 +490,10 @@ function transcriptFacts(tp, sinceMs) {
       if (t > since) { f.promptsSince += 1; if (human) f.humanSince += 1; }
     } else if (o.type === 'assistant' && t !== null) {
       f.lastAssistantMs = t;
-      if (t > since) {
-        const c = o.message && o.message.content;
-        if (Array.isArray(c)) f.toolUseSince += c.filter((b) => b && b.type === 'tool_use').length;
-      }
+      const c = o.message && o.message.content;
+      const txt = Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n').trim() : (typeof c === 'string' ? c.trim() : '');
+      if (txt) f.lastAssistantText = txt;
+      if (t > since && Array.isArray(c)) f.toolUseSince += c.filter((b) => b && b.type === 'tool_use').length;
     }
   }
   return f;
@@ -461,15 +536,7 @@ function liveToolChildren(pid, settings) {
 
 function lastAssistantText(jsonl) {
   let text = '';
-  try {
-    const st = fs.statSync(jsonl);
-    const fd = fs.openSync(jsonl, 'r');
-    const len = Math.min(st.size, 256 * 1024);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, st.size - len);
-    fs.closeSync(fd);
-    text = buf.toString('utf8');
-  } catch (e) { return ''; }
+  try { ({ text } = readTail(jsonl, 256 * 1024)); } catch (e) { return ''; }
   const lines = text.split('\n');
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     let o;
@@ -482,7 +549,6 @@ function lastAssistantText(jsonl) {
   return '';
 }
 
-const WAITING_RE = /^(waiting\b|待ち|待って|待つ)/i;
 
 /**
  * Subagents of the session that are still working: meta without finished:true,
@@ -504,7 +570,7 @@ function liveSubagents(tp, settings, nowMs) {
     if (!(nowMs - mt < settings.subagentStaleMs)) continue;
     const id = n.slice('agent-'.length, -'.meta.json'.length);
     if (meta.finished !== true) { out.push(`${id} (running)`); continue; }
-    if (WAITING_RE.test(lastAssistantText(jl))) out.push(`${id} (finished with "Waiting…")`);
+    if (settings.waitingRe.test(lastAssistantText(jl))) out.push(`${id} (finished with "Waiting…")`);
   }
   return out;
 }
@@ -512,19 +578,26 @@ function liveSubagents(tp, settings, nowMs) {
 /**
  * Is the session quiet enough to /clear? `sinceMs` is when the pause was found
  * done: activity after it means the conversation moved on (progressed → the
- * pause must be redone, never cleared). Returns
- *   { quiet, progressed, reasons: [..], facts: {..} }.
+ * pause must be redone, never cleared). A check whose material cannot be read
+ * (no transcript path / unreadable transcript, no sessions/<pid>.json, no ps)
+ * is UNKNOWN: listed in `unknown` and skipped — it never keeps the gate shut.
+ * Returns { quiet, progressed, reasons: [..], unknown: [..], gone, facts: {..} }
+ * where `gone` says the session this was for no longer exists (cleared by hand,
+ * closed): the caller stops waiting.
  */
 function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date.now() }) {
   const s = settings;
   const reasons = [];
+  const unknown = [];
   const facts = {};
+  let gone = '';
   const on = (c) => s.checks.has(c);
   const tf = transcriptPath ? transcriptFacts(transcriptPath, sinceMs) : null;
-  if ((on('human') || on('queue') || on('progress')) && !tf) reasons.push(`transcript unreadable (${transcriptPath || 'no path'})`);
+  const tfChecks = ['human', 'queue', 'progress', 'waiting'].filter(on);
+  if (tfChecks.length && !tf) unknown.push(`${tfChecks.join('/')}: transcript ${transcriptPath ? `unreadable (${transcriptPath})` : 'path unknown'}`);
   let progressed = false;
   if (tf) {
-    facts.last_human = tf.lastHumanMs ? new Date(tf.lastHumanMs).toISOString() : null;
+    facts.last_human = tf.lastHumanMs ? new Date(tf.lastHumanMs).toISOString() : (tf.tailOnly ? 'before the transcript tail' : null);
     facts.queued = tf.queued;
     facts.tool_use_since = tf.toolUseSince;
     facts.human_since = tf.humanSince;
@@ -540,35 +613,49 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
       const ref = lastTurnIsReply ? Math.max(tf.lastHumanMs, tf.lastAssistantMs || 0) : tf.lastHumanMs;
       if (nowMs - ref < s.humanMs) reasons.push(`${Math.round((nowMs - ref) / 1000)} s since the human's last input${lastTurnIsReply ? ' or its reply' : ''} < ${s.humanMs / 1000} s`);
     }
+    if (on('waiting') && tf.lastAssistantText && s.waitingRe.test(tf.lastAssistantText)) {
+      reasons.push(`the session's last words say it is waiting ("${tf.lastAssistantText.slice(0, 60).replace(/\s+/g, ' ')}")`);
+    }
   }
-  if (on('status')) {
+  if (on('status') || on('children')) {
     const rec = readSessionRecord(pid);
-    if (!rec) reasons.push(`no sessions/${pid}.json`);
-    else if (rec.sessionId !== sid) reasons.push('session id changed (already cleared?)');
-    else {
-      const upd = Number(rec.statusUpdatedAt) || 0;
-      facts.status = rec.status;
-      facts.status_for_s = upd ? Math.round((nowMs - upd) / 1000) : null;
-      if (rec.status !== 'idle' && rec.status !== 'shell') reasons.push(`status ${rec.status}`);
-      else if (upd && nowMs - upd < s.idleMs) reasons.push(`idle ${Math.round((nowMs - upd) / 1000)} s < ${s.idleMs / 1000} s`);
+    if (rec && rec.sessionId && rec.sessionId !== sid) gone = 'the session id changed (cleared by hand?)';
+    else if (pid && !pidAliveShared(pid)) gone = `the Claude process ${pid} is gone`;
+    if (on('status')) {
+      if (!rec || !rec.sessionId) unknown.push(`status: no sessions/${pid || '<pid>'}.json`);
+      else if (rec.sessionId === sid) {
+        const upd = Number(rec.statusUpdatedAt) || 0;
+        facts.status = rec.status;
+        facts.status_for_s = upd ? Math.round((nowMs - upd) / 1000) : null;
+        if (!rec.status) unknown.push('status: no status field');
+        else if (rec.status !== 'idle' && rec.status !== 'shell') reasons.push(`status ${rec.status}`);
+        else if (upd && nowMs - upd < s.idleMs) reasons.push(`idle ${Math.round((nowMs - upd) / 1000)} s < ${s.idleMs / 1000} s`);
+      }
     }
   }
   if (on('children')) {
-    const kids = liveToolChildren(pid, s);
+    const kids = pid ? liveToolChildren(pid, s) : null;
     facts.children = kids ? kids.map((k) => k.pid) : null;
-    if (kids === null) reasons.push('ps failed (children unknown)');
+    if (kids === null) unknown.push(pid ? 'children: ps unavailable' : 'children: Claude pid unknown');
     else if (kids.length) reasons.push(`${kids.length} background shell(s) of the session alive (${kids.map((k) => k.pid).join(',')})`);
   }
   if (on('subagents')) {
-    const live = liveSubagents(transcriptPath, s, nowMs);
-    facts.subagents = live;
-    if (live.length) reasons.push(`subagent(s) not done: ${live.join(', ')}`);
+    if (!transcriptPath) unknown.push('subagents: transcript path unknown');
+    else {
+      const live = liveSubagents(transcriptPath, s, nowMs);
+      facts.subagents = live;
+      if (live.length) reasons.push(`subagent(s) not done: ${live.join(', ')}`);
+    }
   }
-  return { quiet: reasons.length === 0, progressed, reasons, facts };
+  return { quiet: reasons.length === 0, progressed, reasons, unknown, gone, facts };
+}
+
+function pidAliveShared(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
 }
 
 module.exports = {
-  DEFAULT_RESUME_PROMPT, QUIET_CHECKS_ALL, resolveProjectRoot, hasProjectConfig, logDisabledOnce,
+  DEFAULT_RESUME_PROMPT, QUIET_CHECKS_ALL, resolveProjectRoot, hasProjectConfig, logDisabledOnce, runNotify, pidAliveShared,
   quietSettings, resumePrompt, transcriptFacts, findTranscript, readSessionRecord, liveToolChildren, liveSubagents, assessQuiet,
   DEFAULT_PENDING_FILE, DEFAULT_THRESHOLD_USED_PCT, DEFAULT_PAUSE_SKILL, HANDOFF_LATEST_RE, AUTOPAUSE_DEFAULTS, cleanSkillName,
   readJson, writeJsonAtomic, sid8, toPosix, claudeHome, makeLogger, sleepMs, readStdinJson, readProjectConfig,

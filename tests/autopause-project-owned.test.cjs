@@ -38,8 +38,8 @@ describe('config view', () => {
     assert.equal(arr.pause_instructions, 'one\ntwo');
     const str = shared.readAutopauseConfig('', { autopause: { pause_instructions: '  just this ' } });
     assert.equal(str.pause_instructions, 'just this');
-    const skills = shared.readAutopauseConfig('', { autopause: { pause_skill: '/kagefumi-pause', resume_skill: 'plugin:resume' } });
-    assert.equal(skills.pause_skill, 'kagefumi-pause');
+    const skills = shared.readAutopauseConfig('', { autopause: { pause_skill: '/acme-pause', resume_skill: 'plugin:resume' } });
+    assert.equal(skills.pause_skill, 'acme-pause');
     assert.equal(skills.resume_skill, 'plugin:resume');
     const bad = shared.readAutopauseConfig('', { autopause: { pause_skill: 'x; rm -rf /', resume_skill: '$(id)' } });
     assert.equal(bad.pause_skill, '', 'not a skill name → ignored, the default applies');
@@ -57,8 +57,8 @@ describe('blockReason', () => {
   });
 
   test('custom skill and instructions replace the GSD-specific wording', () => {
-    const r = pauseHook.blockReason(80, 75, '.planning/HANDOFF.latest.x.json', { skill: 'kagefumi-pause', instructions: 'Update the entry file.\nThen commit.' });
-    assert.match(r, /Run the `kagefumi-pause` skill NOW/);
+    const r = pauseHook.blockReason(80, 75, '.planning/HANDOFF.latest.x.json', { skill: 'acme-pause', instructions: 'Update the entry file.\nThen commit.' });
+    assert.match(r, /Run the `acme-pause` skill NOW/);
     assert.match(r, /Update the entry file\.\nThen commit\./);
     assert.match(r, /Do not ask the user anything/);
     assert.ok(!/gsd-pause-work/.test(r) && !/WIP commit/.test(r) && !/older handoff/.test(r));
@@ -110,24 +110,24 @@ describe('end to end', () => {
     const { dir, cfg, tools } = makeProject(t, {});
     const seen = path.join(tools, 'guard-env.txt');
     const guard = script(tools, 'guard.js', `require('fs').writeFileSync(${JSON.stringify(seen)}, process.env.GSD_PAUSE_PROJECT_DIR || '')`);
-    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, pause_skill: 'kagefumi-pause', pause_instructions: ['Update the entry file.', 'Then commit.'], guard_command: guard } }));
+    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, pause_skill: 'acme-pause', pause_instructions: ['Update the entry file.', 'Then commit.'], guard_command: guard } }));
     const ctx = writeCtx('OWNSID', 90);
     t.after(() => { try { fs.unlinkSync(ctx); } catch { /* gone */ } });
     const r = run(PAUSE, dir, cfg, { session_id: 'OWNSID', stop_hook_active: false });
     assert.equal(r.exitCode, 0, r.stderr);
     assert.equal(r.json.decision, 'block');
-    assert.match(r.json.reason, /Run the `kagefumi-pause` skill NOW/);
+    assert.match(r.json.reason, /Run the `acme-pause` skill NOW/);
     assert.match(r.json.reason, /Update the entry file\.\nThen commit\./);
     assert.equal(fs.readFileSync(seen, 'utf8'), dir);
     assert.equal(readState(dir).phase, 'pause-requested');
   });
 
   test('--request-now names the project skill', (t) => {
-    const { dir, cfg } = makeProject(t, { pause_skill: 'kagefumi-pause' });
+    const { dir, cfg } = makeProject(t, { pause_skill: 'acme-pause' });
     const env = { ...process.env, CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_SESSION_ID: 'OWNSID' };
     const r = runHook(PAUSE, ['--request-now'], { input: '', env, timeoutMs: HOOK_TIMEOUT_MS, cwd: dir });
     assert.equal(r.exitCode, 0, r.stderr);
-    assert.match(r.stdout, /Now run the kagefumi-pause skill/);
+    assert.match(r.stdout, /Now run the acme-pause skill/);
   });
 
   test('done_command: not done → nothing; done (exit 0) → clear_command spawned once, role from the JSON line', async (t) => {
@@ -141,7 +141,7 @@ describe('end to end', () => {
       if (!fs.existsSync(${JSON.stringify(flag)})) { console.log('not yet'); process.exit(1); }
       console.log(JSON.stringify({ role_id: 'impl-1', role: 'implementer', note: 'entry file committed' }));`);
     const clear = script(tools, 'clear.js', `require('fs').writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ role: process.env.GSD_CLEAR_ROLE, role_id: process.env.GSD_CLEAR_ROLE_ID, json: process.env.GSD_CLEAR_HANDOFF_JSON, md: process.env.GSD_CLEAR_HANDOFF_MD, sid: process.env.GSD_CLEAR_SESSION_ID, pid: process.env.GSD_CLEAR_CLAUDE_PID }))`);
-    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, quiet_gate: false, done_command: done, clear_command: clear, pause_skill: 'kagefumi-pause' } }));
+    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, quiet_gate: false, done_command: done, clear_command: clear, pause_skill: 'acme-pause' } }));
     const ctx = writeCtx('OWNSID', 90);
     t.after(() => { try { fs.unlinkSync(ctx); } catch { /* gone */ } });
 
@@ -210,7 +210,7 @@ describe('end to end', () => {
     const resumeCmd = script(tools, 'resume.js', `console.log('ENTRY: next step is X; role ' + process.env.GSD_RESUME_ROLE_ID + ' from ' + process.env.GSD_RESUME_OLD_SESSION_ID + ' in ' + process.env.GSD_RESUME_PROJECT_DIR)`);
     const claimed = path.join(tools, 'claim.txt');
     const claimCmd = script(tools, 'claim.js', `require('fs').writeFileSync(${JSON.stringify(claimed)}, process.env.GSD_RESUME_SESSION_ID)`);
-    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, resume_skill: 'kagefumi-resume', resume_command: resumeCmd, claim_command: claimCmd } }));
+    fs.writeFileSync(path.join(dir, '.planning', 'config.json'), JSON.stringify({ autopause: { enabled: true, resume_skill: 'acme-resume', resume_command: resumeCmd, claim_command: claimCmd } }));
     fs.writeFileSync(path.join(cfg, 'sessions', '4242.json'), JSON.stringify({ sessionId: 'NEW', name: 'pane' }));
     // A GSD handoff on disk must stay untouched by a project-owned resume.
     fs.writeFileSync(path.join(dir, '.planning', 'HANDOFF.latest.impl-1.json'), '{}');
@@ -218,7 +218,7 @@ describe('end to end', () => {
     const r = run(RESUME, dir, cfg, { source: 'clear', session_id: 'NEW' });
     assert.equal(r.exitCode, 0, r.stderr);
     const text = injected(r);
-    assert.match(text, /Run `\/kagefumi-resume` first/);
+    assert.match(text, /Run `\/acme-resume` first/);
     assert.match(text, /ENTRY: next step is X; role impl-1 from OLD in /);
     assert.ok(!/STATE\.md|Handoff markdown/.test(text), 'no STATE.md excerpt, no handoff markdown');
     assert.equal(fs.readFileSync(claimed, 'utf8'), 'NEW', 'claim_command still runs');
@@ -232,15 +232,15 @@ describe('end to end', () => {
   });
 
   test('resume_skill without a role works (only the pending record gates it)', (t) => {
-    const { dir, cfg } = makeProject(t, { resume_skill: 'kagefumi-resume' });
+    const { dir, cfg } = makeProject(t, { resume_skill: 'acme-resume' });
     fs.writeFileSync(path.join(cfg, 'sessions', '4242.json'), JSON.stringify({ sessionId: 'NEW' }));
     writePending(dir, { role: undefined, role_id: undefined });
     const r = run(RESUME, dir, cfg, { source: 'clear', session_id: 'NEW' });
-    assert.match(injected(r), /Run `\/kagefumi-resume` first/);
+    assert.match(injected(r), /Run `\/acme-resume` first/);
   });
 
   test('pending that does not validate → nothing injected, the reason only in the log', (t) => {
-    const { dir, cfg } = makeProject(t, { resume_skill: 'kagefumi-resume' });
+    const { dir, cfg } = makeProject(t, { resume_skill: 'acme-resume' });
     fs.writeFileSync(path.join(dir, '.planning', 'HANDOFF.latest.impl-1.json'), '{}');
     // unchanged session id
     fs.writeFileSync(path.join(cfg, 'sessions', '4242.json'), JSON.stringify({ sessionId: 'OLD' }));

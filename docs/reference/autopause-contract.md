@@ -173,9 +173,14 @@ expected to type `/clear` into the session and to write the pending record descr
 
 ### Project root
 
-Both hooks act on `CLAUDE_PROJECT_DIR` when it holds `.planning/config.json`, else on the
-nearest ancestor of the hook's `cwd` (cwd included) that does, else on `cwd`. The hook's `cwd` is
-the session's current directory: a session that ran `cd .planning` used to read
+All three hooks (pause, resume, context monitor) act on the nearest directory holding
+`.planning/config.json`, walking up from the hook's `cwd` — **bounded**, so a session never picks
+up an enclosing project's config: with `CLAUDE_PROJECT_DIR` the walk stops there (cwd outside it:
+`CLAUDE_PROJECT_DIR` only); without it the walk stops at cwd's git toplevel (a `.planning` that is
+its own repository counts as part of the project above it); `$HOME` is a candidate only when it is
+cwd itself. So a nested repository, a session started in `.claude/worktrees/<x>`, or a
+`$HOME/.planning` never switch autopause on for the sessions below them. The hook's `cwd` is the
+session's current directory: a session that ran `cd .planning` used to read
 `.planning/.planning/config.json`, find autopause off and skip every Stop silently. A project
 whose config exists but has `autopause.enabled` not true gets one line per session (hook, session,
 root and how it was found, cwd, config path) in `<CLAUDE_CONFIG_DIR>/logs/gsd-autopause.log` —
@@ -198,21 +203,41 @@ command; it records `clear-deferred` and spawns a detached waiter
 | `human` | ≥ `quiet_human_s` (300) since the last human prompt (`origin.kind == "human"`) — counted from the end of its reply when that reply is the last turn |
 | `queue` | no queued message (transcript `queue-operation` enqueue − dequeue − remove) |
 | `progress` | no human prompt and no tool call in the transcript after the pause was found done |
+| `waiting` | the session's own last words do not match `quiet_waiting_re` (default English "Waiting…"; set it for other languages) |
+
+A check whose material cannot be read — no `transcript_path` in the Stop input or an unreadable
+transcript, no `sessions/<pid>.json` or no status in it, no `ps` — is **unknown**: logged (and
+reported once through `notify_command`) and skipped, never keeping the gate shut. The transcript is
+read from its last 8 MB; a human prompt older than that counts as old. If the session id in
+`sessions/<pid>.json` changes or the Claude process exits while waiting (cleared or closed by
+hand) the waiter stops without clearing or notifying. The waiter is identified by a token written
+into the state before it is spawned, re-reads the config every poll and the state right before
+every write (a Stop's decision is never overwritten).
 
 Then it spawns `clear_command` (`clear-spawned`, the facts it saw are logged). While waiting,
 `state.reason` and the log say why (one line per change). Outcomes besides the clear:
 
 - **The conversation moved on** (`progress` fails — also checked at every Stop while deferred,
-  so a turn that ends before the next poll counts): the pause is void → `repause-needed`; the
-  next Stop (not `stop_hook_active`) re-arms `pause-requested` with a fresh `requested_at`
-  (`repause: true`, so a done_command's old mark no longer counts and a handoff must be newer
-  than the deferral) and blocks with "run the pause again".
+  so a turn that ends before the next poll counts): the pause is void → `repause-needed`. Not
+  every turn re-asks: a Stop re-arms `pause-requested` (fresh `requested_at`, `repause: true`, so a
+  done_command's old mark no longer counts and a handoff must be newer than the deferral) and
+  blocks with "run the pause again" only when the human's last input is ≥ `quiet_human_s` old,
+  ≥ `quiet_repause_gap_min` (20) after the previous repause, and at most `quiet_repause_max` (2)
+  times per pause — then one `notify_command` message and no more asking (a hand-run pause
+  re-arms). Until then the Stop does nothing (no threshold request either); the session is not
+  cleared.
 - **Never quiet** within `quiet_max_wait_min` (120; the 30-min request TTL covers request → done
   only): `clear-abandoned`, one `notify_command` message, nothing typed.
 - `quiet_high_used_pct` > 0: one `notify_command` message while deferred at or above it.
 - A deferred state whose waiter died is treated as `clear-abandoned` at the next Stop.
 
 `quiet_gate: false` restores the immediate spawn.
+
+Known false "quiet" (not detected): background work detached from the Claude process (`setsid`,
+`nohup … &` re-parented to init), waiting on another session's reply or a scheduled wake-up when
+the last words do not match `quiet_waiting_re`, remote jobs waited on without a local process,
+and a subagent that died without `finished` in its meta (counted as running for up to
+`quiet_subagent_stale_h`, a false "busy" instead).
 
 ### Resume prompt
 

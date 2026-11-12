@@ -29,7 +29,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { HOOK_ON_CRASH, allow, crash } = require('./lib/hook-exit.js');
 const { readConfigFileBounded } = require('./lib/config-read.js');
-const { readAutopauseConfig, resolveThreshold } = require('./lib/autopause-shared.js');
+const { readAutopauseConfig, resolveThreshold, resolveProjectRoot } = require('./lib/autopause-shared.js');
 
 // This hook only injects an advisory context-usage warning; it never blocks
 // the tool call it rides in on. A crash here (e.g. a malformed bridge file)
@@ -404,7 +404,9 @@ const handleStdinEnd = () => {
     let thresholds = { warning: WARNING_THRESHOLD, critical: CRITICAL_THRESHOLD };
     let autopause = { enabled: false, threshold: 100 - CRITICAL_THRESHOLD };
     try {
-      const configPath = path.join(cwd, '.planning', 'config.json');
+      // The same root the pause hook acts on (CLAUDE_PROJECT_DIR / bounded ancestors), so a
+      // session in .planning/ gets the autopause wording the pause hook will follow.
+      const configPath = path.join(resolveProjectRoot(cwd).root, '.planning', 'config.json');
       const config = JSON.parse(readConfigFileBounded(configPath, { required: true }));
       if (config.hooks?.context_warnings === false) {
         allow(undefined);
@@ -547,7 +549,7 @@ const handleStdinEnd = () => {
     writeSentinel(warnPath, JSON.stringify(warnData));
 
     // Detect if GSD is active (has .planning/STATE.md in working directory)
-    const isGsdActive = fs.existsSync(path.join(cwd, '.planning', 'STATE.md'));
+    const isGsdActive = fs.existsSync(path.join(resolveProjectRoot(cwd).root, '.planning', 'STATE.md'));
 
     // On CRITICAL with active GSD project, auto-record session state as a
     // breadcrumb for /gsd:resume-work (#1974). Fire-and-forget subprocess —

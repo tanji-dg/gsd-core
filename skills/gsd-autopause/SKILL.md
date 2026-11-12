@@ -130,7 +130,8 @@ line for this session (the hook found the project but autopause is off there).
   gets a one-line listing and `/gsd-resume-work` picks up by hand.
 - **Quiet gate.** A done pause is cleared only when the session is quiet (idle ≥ 60 s, no
   background Bash shells, no unfinished subagent, 5 min since your last input, nothing queued).
-  If the conversation moves on meanwhile the pause is void and the next Stop asks for it again;
+  If the conversation moves on meanwhile the pause is void; a later Stop asks for it again once you
+  have been quiet for a while (at most twice, 20 min apart);
   after 2 h without quiet nothing is cleared and notify_command reports it. Tune or switch off with
   `autopause.quiet_*`.
 - **Resume prompt.** After `/clear` the clear command types `autopause.resume_prompt` (default

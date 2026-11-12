@@ -567,12 +567,12 @@ const capabilities = {
       "autopause.quiet_gate": {
         "type": "boolean",
         "default": true,
-        "description": "Quiet gate: once the pause is done, do not spawn clear_command at once — a detached waiter (`gsd-pause-hook.js --await-quiet`) spawns it only when the session is inactive (autopause.quiet_checks). Activity after the pause voids it (repause-needed → the next Stop asks for the pause again); after quiet_max_wait_min it gives up without clearing (notify_command). false = the immediate spawn."
+        "description": "Quiet gate: once the pause is done, do not spawn clear_command at once — a detached waiter (`gsd-pause-hook.js --await-quiet`) spawns it only when the session is inactive (autopause.quiet_checks). Activity after the pause voids it (repause-needed; a later quiet Stop asks for the pause again, bounded by quiet_repause_*); after quiet_max_wait_min it gives up without clearing (notify_command). false = the immediate spawn."
       },
       "autopause.quiet_checks": {
         "type": "string",
-        "default": "status,children,subagents,human,queue,progress",
-        "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done)."
+        "default": "status,children,subagents,human,queue,progress,waiting",
+        "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
       },
       "autopause.quiet_idle_s": {
         "type": "number",
@@ -613,6 +613,21 @@ const capabilities = {
         "type": "string",
         "default": "",
         "description": "Quiet gate: regular expression of child command lines NOT to count (a project's resident watchers)."
+      },
+      "autopause.quiet_waiting_re": {
+        "type": "string",
+        "default": "^(waiting\\b|still waiting\\b|i will wait\\b)",
+        "description": "Quiet gate: case-insensitive regular expression for last words that mean \"still waiting for something\" — a subagent's (finished but waiting) and the session's own (the waiting check). Set it for sessions that do not write English."
+      },
+      "autopause.quiet_repause_max": {
+        "type": "number",
+        "default": 2,
+        "description": "Quiet gate: how many times one pause may be asked again after the conversation moved on; then one notify_command message and no more asking."
+      },
+      "autopause.quiet_repause_gap_min": {
+        "type": "number",
+        "default": 20,
+        "description": "Quiet gate: minimum minutes between two repause requests. A repause is also asked only at a Stop where the human's last input is at least quiet_human_s old."
       }
     },
     "hooks": [],
@@ -5270,6 +5285,9 @@ const configKeys = {
   "autopause.quiet_high_used_pct": "autopause",
   "autopause.quiet_child_match": "autopause",
   "autopause.quiet_child_ignore": "autopause",
+  "autopause.quiet_waiting_re": "autopause",
+  "autopause.quiet_repause_max": "autopause",
+  "autopause.quiet_repause_gap_min": "autopause",
   "workflow.windows_enforce": "broken-windows",
   "review.models.claude": "claude",
   "review.max_prompt_tokens_per_reviewer.claude": "claude",
@@ -5494,13 +5512,13 @@ const configSchema = {
     "owner": "autopause",
     "type": "boolean",
     "default": true,
-    "description": "Quiet gate: once the pause is done, do not spawn clear_command at once — a detached waiter (`gsd-pause-hook.js --await-quiet`) spawns it only when the session is inactive (autopause.quiet_checks). Activity after the pause voids it (repause-needed → the next Stop asks for the pause again); after quiet_max_wait_min it gives up without clearing (notify_command). false = the immediate spawn."
+    "description": "Quiet gate: once the pause is done, do not spawn clear_command at once — a detached waiter (`gsd-pause-hook.js --await-quiet`) spawns it only when the session is inactive (autopause.quiet_checks). Activity after the pause voids it (repause-needed; a later quiet Stop asks for the pause again, bounded by quiet_repause_*); after quiet_max_wait_min it gives up without clearing (notify_command). false = the immediate spawn."
   },
   "autopause.quiet_checks": {
     "owner": "autopause",
     "type": "string",
-    "default": "status,children,subagents,human,queue,progress",
-    "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done)."
+    "default": "status,children,subagents,human,queue,progress,waiting",
+    "description": "Comma-separated checks of the quiet gate (a JSON array is accepted): status (host status idle ≥ quiet_idle_s), children (no tool shell under the Claude pid), subagents (none unfinished / finished with \"Waiting…\"), human (quiet_human_s since the last human prompt — and its reply when that was the last turn), queue (nothing queued), progress (no human prompt or tool call after the pause was done), waiting (the session's own last words do not match quiet_waiting_re). A check whose material cannot be read is logged as unknown and skipped."
   },
   "autopause.quiet_idle_s": {
     "owner": "autopause",
@@ -5549,6 +5567,24 @@ const configSchema = {
     "type": "string",
     "default": "",
     "description": "Quiet gate: regular expression of child command lines NOT to count (a project's resident watchers)."
+  },
+  "autopause.quiet_waiting_re": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "^(waiting\\b|still waiting\\b|i will wait\\b)",
+    "description": "Quiet gate: case-insensitive regular expression for last words that mean \"still waiting for something\" — a subagent's (finished but waiting) and the session's own (the waiting check). Set it for sessions that do not write English."
+  },
+  "autopause.quiet_repause_max": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 2,
+    "description": "Quiet gate: how many times one pause may be asked again after the conversation moved on; then one notify_command message and no more asking."
+  },
+  "autopause.quiet_repause_gap_min": {
+    "owner": "autopause",
+    "type": "number",
+    "default": 20,
+    "description": "Quiet gate: minimum minutes between two repause requests. A repause is also asked only at a Stop where the human's last input is at least quiet_human_s old."
   },
   "workflow.windows_enforce": {
     "owner": "broken-windows",
