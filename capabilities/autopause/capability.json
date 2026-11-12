@@ -131,13 +131,18 @@
     },
     "autopause.quiet_nonhuman_void_tools": {
       "type": "string",
-      "default": "Edit,Write,MultiEdit,NotebookEdit",
-      "description": "Quiet gate (with quiet_ignore_nonhuman_input): comma-separated tool names that still void a done pause when called in a turn answering non-human input."
+      "default": "Agent,Edit,Write,MultiEdit,NotebookEdit",
+      "description": "Quiet gate (with quiet_ignore_nonhuman_input): comma-separated tool names that still void a done pause when called in a turn answering non-human input. Agent is included so a launched subagent counts even with quiet_ignore_subagents."
+    },
+    "autopause.quiet_nonhuman_void_tool_re": {
+      "type": "string",
+      "default": "^mcp__.*__(create|update|batch|delete|write|set)|^(ArtifactData|Artifact)$",
+      "description": "Quiet gate (with quiet_ignore_nonhuman_input): regular expression on the tool name; a match in a turn answering non-human input still voids a done pause (default: MCP create/update/batch/delete/write/set tools, Artifact, ArtifactData). Invalid: logged once and ignored."
     },
     "autopause.quiet_nonhuman_void_bash_re": {
       "type": "string",
-      "default": "\\bgit\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\\b",
-      "description": "Quiet gate (with quiet_ignore_nonhuman_input): a Bash command matching this regular expression, called in a turn answering non-human input, still voids a done pause."
+      "default": "\\bgit\\b(?:\\s+-[Cc]\\s+\\S+)*\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout|stash|switch|restore|clean|am|apply)\\b|\\bsed\\s+(-\\S*\\s+)*-i|\\btee\\b|\\b(mv|rm|cp|install)\\s|(^|[^0-9&>])>>?\\s*(?!&|/dev/null)\\S|\\bgh\\s+(pr|issue|release)\\s+(create|merge|edit|close)",
+      "description": "Quiet gate (with quiet_ignore_nonhuman_input): a Bash command matching this regular expression (state-changing git, sed -i, tee, file redirects, mv/rm/cp/install, gh pr/issue/release writes), called in a turn answering non-human input, still voids a done pause. False positives only stop the clear. Invalid: logged once and ignored."
     },
     "autopause.quiet_poll_s": {
       "type": "number",

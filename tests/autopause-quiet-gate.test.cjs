@@ -421,6 +421,31 @@ describe('non-human input (peer, task-notification, injections)', () => {
     assert.equal(facts([human(PAUSE_DONE - 5000), peerMeta(NOW - 100000), toolN(NOW - 90000, 'Edit')], PAUSE_DONE, t, { quiet_nonhuman_void_tools: '' }).progressed, false);
   });
 
+  test('non-human turn: git -C/-c, Agent, sed -i, tee, redirects, MCP update void; /dev/null and 2>&1 do not', (t) => {
+    const bash = (c) => toolN(NOW - 90000, 'Bash', { command: c });
+    const run = (call, over) => facts([human(PAUSE_DONE - 5000), peerMeta(NOW - 100000), call], PAUSE_DONE, t, over).progressed;
+    for (const c of ['git -C .planning commit -m x', 'git -c user.name=a commit -m x', 'git -C .planning push', 'sed -i s/a/b/ f', 'echo x | tee f', 'echo x > f', 'echo x >> f', 'mv a b', 'gh pr create -t x']) assert.equal(run(bash(c)), true, c);
+    for (const c of ['ls > /dev/null', 'ls 2>&1', 'ls 2>&1 | head', 'git log', 'cat f']) assert.equal(run(bash(c)), false, c);
+    assert.equal(run(toolN(NOW - 90000, 'Agent')), true);
+    assert.equal(run(toolN(NOW - 90000, 'Agent'), { quiet_ignore_subagents: true }), true);
+    assert.equal(run(toolN(NOW - 90000, 'mcp__claude_ai_Claude_Docs__update')), true);
+    assert.equal(run(toolN(NOW - 90000, 'mcp__claude_ai_Claude_Docs__read')), false);
+    assert.equal(run(toolN(NOW - 90000, 'ArtifactData')), true);
+  });
+
+  test('an invalid void regexp is logged once and ignored', (t) => {
+    const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'gsd-ap-bad-'));
+    t.after(() => cleanup(cfg));
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    t.after(() => { if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev; });
+    const q = settings({ quiet_nonhuman_void_tool_re: '(' });
+    settings({ quiet_nonhuman_void_tool_re: '(' });
+    assert.equal(q.nonhumanVoid.toolRe, null);
+    const log = fs.readFileSync(path.join(cfg, 'logs', 'gsd-autopause.log'), 'utf8');
+    assert.equal(log.split('quiet_nonhuman_void_tool_re').length - 1, 1);
+  });
+
   test('quiet_ignore_nonhuman_input: false keeps the old behaviour', (t) => {
     const lines = [human(PAUSE_DONE - 400000), say(PAUSE_DONE - 390000), taskNote(NOW - 100000), tool(NOW - 90000), say(NOW - 10000)];
     const off = facts(lines, PAUSE_DONE, t, { quiet_ignore_nonhuman_input: false });

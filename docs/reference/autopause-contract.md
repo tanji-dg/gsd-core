@@ -213,10 +213,14 @@ or `[csm]`. An `isMeta` line with no origin that is a bare `<system-reminder>` (
 Stop feedback do not start a turn of either kind. The assistant entries after a non-human input belong to
 a non-human turn until the next human prompt: they do not extend the `human` check (counted only from the
 human's last input or the end of the reply to it), and their tool calls are recorded in the facts
-(`nonhuman_since`) but do not make `progress` fail — unless the call changes things: a tool named in
-`quiet_nonhuman_void_tools` (default `Edit,Write,MultiEdit,NotebookEdit`) or a Bash command matching
-`quiet_nonhuman_void_bash_re` (default `\bgit\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\b`)
-counts like a human turn's call and voids the pause. So a done pause survives peer messages and
+(`nonhuman_since`) but do not make `progress` fail — unless the call changes things, in which case it counts
+like a human turn's call and voids the pause: a tool named in `quiet_nonhuman_void_tools` (default
+`Agent,Edit,Write,MultiEdit,NotebookEdit`), a tool name matching `quiet_nonhuman_void_tool_re` (default: MCP
+`create|update|batch|delete|write|set` tools, `Artifact`, `ArtifactData`), or a Bash command matching
+`quiet_nonhuman_void_bash_re` (default: state-changing `git` incl. `git -C dir` / `git -c k=v`, `sed -i`, `tee`,
+`>`/`>>` redirects other than `/dev/null` and fd duplication, `mv|rm|cp|install`, `gh pr|issue|release`
+create/merge/edit/close; a false positive only stops the clear). An invalid regular expression is logged once
+(`gsd-autopause.log`) and ignored. So a done pause survives peer messages and
 subagent completions that the session merely answers. A human prompt after the pause still voids it, and
 so do tool calls in a human turn. Read-only work (Read, SendMessage, ...) does not void it. Set `quiet_ignore_nonhuman_input: false` for
 the old, stricter rule (every tool call after the pause voids it, replies extend the human check).

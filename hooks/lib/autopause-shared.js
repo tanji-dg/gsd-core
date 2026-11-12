@@ -71,8 +71,9 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   quiet_ignore_nonhuman_input: true,
   // A tool call that answers non-human input still voids the pause when its tool name is in
   // quiet_nonhuman_void_tools (comma list) or it is a Bash command matching quiet_nonhuman_void_bash_re.
-  quiet_nonhuman_void_tools: 'Edit,Write,MultiEdit,NotebookEdit',
-  quiet_nonhuman_void_bash_re: '\\bgit\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\\b',
+  quiet_nonhuman_void_tools: 'Agent,Edit,Write,MultiEdit,NotebookEdit',
+  quiet_nonhuman_void_tool_re: '^mcp__.*__(create|update|batch|delete|write|set)|^(ArtifactData|Artifact)$',
+  quiet_nonhuman_void_bash_re: '\\bgit\\b(?:\\s+-[Cc]\\s+\\S+)*\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout|stash|switch|restore|clean|am|apply)\\b|\\bsed\\s+(-\\S*\\s+)*-i|\\btee\\b|\\b(mv|rm|cp|install)\\s|(^|[^0-9&>])>>?\\s*(?!&|/dev/null)\\S|\\bgh\\s+(pr|issue|release)\\s+(create|merge|edit|close)',
   quiet_poll_s: 60,
   quiet_max_wait_min: 120,
   quiet_subagent_stale_h: 6,
@@ -414,6 +415,20 @@ function safeRegExp(src, fallback, flags = '') {
   try { return new RegExp(src, flags); } catch (e) { return fallback; }
 }
 
+const WARNED_BAD_RE = new Set();
+/** A configured regexp for the non-human void keys; an invalid one is logged once per process and then ignored. */
+function voidRegExp(key, v) {
+  const src = v == null ? AUTOPAUSE_DEFAULTS[key] : v;
+  if (!src) return null;
+  try { return new RegExp(src); } catch (e) {
+    if (!WARNED_BAD_RE.has(key + '|' + src)) {
+      WARNED_BAD_RE.add(key + '|' + src);
+      try { makeLogger(path.join(claudeHome(), 'logs', 'gsd-autopause.log'))(`config: autopause.${key} is not a valid regular expression (${e.message}) - ignored`); } catch (e2) { /* best effort */ }
+    }
+    return null;
+  }
+}
+
 /** The quiet-gate settings from an autopause view (readAutopauseConfig). */
 function quietSettings(autopause) {
   const a = autopause || AUTOPAUSE_DEFAULTS;
@@ -428,7 +443,8 @@ function quietSettings(autopause) {
     ignoreNonhumanInput: a.quiet_ignore_nonhuman_input !== false,
     nonhumanVoid: {
       tools: new Set(String(a.quiet_nonhuman_void_tools == null ? AUTOPAUSE_DEFAULTS.quiet_nonhuman_void_tools : a.quiet_nonhuman_void_tools).split(/[\s,]+/).filter(Boolean)),
-      bashRe: safeRegExp(a.quiet_nonhuman_void_bash_re == null ? AUTOPAUSE_DEFAULTS.quiet_nonhuman_void_bash_re : a.quiet_nonhuman_void_bash_re, null),
+      toolRe: voidRegExp('quiet_nonhuman_void_tool_re', a.quiet_nonhuman_void_tool_re),
+      bashRe: voidRegExp('quiet_nonhuman_void_bash_re', a.quiet_nonhuman_void_bash_re),
     },
     pollMs: pollEnv > 0 ? pollEnv : Math.max(1, Number(a.quiet_poll_s)) * 1000,
     maxWaitMs: Number(a.quiet_max_wait_min) * 60000,
@@ -539,6 +555,7 @@ function readTail(p, bytes) {
 function isVoidingToolUse(b, opts) {
   if (!opts) return false;
   if (opts.tools && opts.tools.has(b.name)) return true;
+  if (opts.toolRe && typeof b.name === 'string' && opts.toolRe.test(b.name)) return true;
   const cmd = b.input && typeof b.input.command === 'string' ? b.input.command : '';
   return !!(b.name === 'Bash' && opts.bashRe && cmd && opts.bashRe.test(cmd));
 }
