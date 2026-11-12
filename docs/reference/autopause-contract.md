@@ -207,16 +207,18 @@ command; it records `clear-deferred` and spawns a detached waiter
 
 **Non-human input** (`quiet_ignore_nonhuman_input`, default `true`). A user entry is non-human when its
 `origin.kind` is anything but `human` (`peer`, `task-notification`, ...), when a `human` entry holds only
-`<system-reminder>` blocks, or — with no origin, usually `isMeta` — when its text starts with
-`<cross-session-message`, `Another Claude session sent a message`, `<task-notification` (SubagentHandback),
-`[csm]` or `<system-reminder>`. Tool results, skill bodies, local-command echoes and the pause hook's own
+`<system-reminder>` blocks (at least one, and no other text or image: an image-only human input stays human), or — with no origin, usually `isMeta` — when its text starts with
+`<cross-session-message`, `Another Claude session sent a message`, `<task-notification` (SubagentHandback)
+or `[csm]`. An `isMeta` line with no origin that is a bare `<system-reminder>` (e.g. a session-rename note) and any other `isMeta` entry without origin (a `/loop` request, skill body) does not change the turn: it stays with the previous owner. Tool results, skill bodies, local-command echoes and the pause hook's own
 Stop feedback do not start a turn of either kind. The assistant entries after a non-human input belong to
 a non-human turn until the next human prompt: they do not extend the `human` check (counted only from the
 human's last input or the end of the reply to it), and their tool calls are recorded in the facts
-(`nonhuman_since`) but do not make `progress` fail. So a done pause survives peer messages and
+(`nonhuman_since`) but do not make `progress` fail — unless the call changes things: a tool named in
+`quiet_nonhuman_void_tools` (default `Edit,Write,MultiEdit,NotebookEdit`) or a Bash command matching
+`quiet_nonhuman_void_bash_re` (default `\bgit\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\b`)
+counts like a human turn's call and voids the pause. So a done pause survives peer messages and
 subagent completions that the session merely answers. A human prompt after the pause still voids it, and
-so do tool calls in a human turn. Limit: a non-human input that makes the session do real work
-(edits, commits) after the pause does not void it either; set `quiet_ignore_nonhuman_input: false` for
+so do tool calls in a human turn. Read-only work (Read, SendMessage, ...) does not void it. Set `quiet_ignore_nonhuman_input: false` for
 the old, stricter rule (every tool call after the pause voids it, replies extend the human check).
 
 A check whose material cannot be read — no `transcript_path` in the Stop input or an unreadable

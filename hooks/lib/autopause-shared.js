@@ -69,6 +69,10 @@ const AUTOPAUSE_DEFAULTS = Object.freeze({
   // human activity, and the turns that answer it are not "the conversation moved on".
   // false = the old behaviour (the human check counts the replies to it; progress counts its tool calls).
   quiet_ignore_nonhuman_input: true,
+  // A tool call that answers non-human input still voids the pause when its tool name is in
+  // quiet_nonhuman_void_tools (comma list) or it is a Bash command matching quiet_nonhuman_void_bash_re.
+  quiet_nonhuman_void_tools: 'Edit,Write,MultiEdit,NotebookEdit',
+  quiet_nonhuman_void_bash_re: '\\bgit\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\\b',
   quiet_poll_s: 60,
   quiet_max_wait_min: 120,
   quiet_subagent_stale_h: 6,
@@ -422,6 +426,10 @@ function quietSettings(autopause) {
     idleMs: Number(a.quiet_idle_s) * 1000,
     humanMs: Number(a.quiet_human_s) * 1000,
     ignoreNonhumanInput: a.quiet_ignore_nonhuman_input !== false,
+    nonhumanVoid: {
+      tools: new Set(String(a.quiet_nonhuman_void_tools == null ? AUTOPAUSE_DEFAULTS.quiet_nonhuman_void_tools : a.quiet_nonhuman_void_tools).split(/[\s,]+/).filter(Boolean)),
+      bashRe: safeRegExp(a.quiet_nonhuman_void_bash_re == null ? AUTOPAUSE_DEFAULTS.quiet_nonhuman_void_bash_re : a.quiet_nonhuman_void_bash_re, null),
+    },
     pollMs: pollEnv > 0 ? pollEnv : Math.max(1, Number(a.quiet_poll_s)) * 1000,
     maxWaitMs: Number(a.quiet_max_wait_min) * 60000,
     subagentStaleMs: Number(a.quiet_subagent_stale_h) * 3600000,
@@ -460,6 +468,19 @@ function isToolResultOnly(content) {
   return Array.isArray(content) && content.length > 0 && content.every((c) => c && c.type === 'tool_result');
 }
 
+// true when the content has at least one <system-reminder> block and nothing else (no other text, no image).
+function onlySystemReminders(content) {
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (Array.isArray(content) ? content : []);
+  if (!blocks.length) return false;
+  let reminders = 0;
+  for (const b of blocks) {
+    if (!b || b.type !== 'text' || typeof b.text !== 'string') return false;
+    const rest = b.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, () => { reminders += 1; return ''; }).trim();
+    if (rest) return false;
+  }
+  return reminders > 0;
+}
+
 function entryText(content) {
   if (typeof content === 'string') return content;
   return Array.isArray(content) ? content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('\n') : '';
@@ -467,7 +488,7 @@ function entryText(content) {
 
 // Text that only the harness / another process injected: a peer message, a task notification
 // (SubagentHandback), a csm message, a bare system-reminder.
-const INJECTED_TEXT_RE = /^\s*(?:<cross-session-message\b|Another Claude session sent a message|<task-notification\b|\[csm\]|<system-reminder>)/;
+const INJECTED_TEXT_RE = /^\s*(?:<cross-session-message\b|Another Claude session sent a message|<task-notification\b|\[csm\])/;
 
 /**
  * Who started a user entry: 'human' | 'nonhuman' | null (null = does not change who the current
@@ -483,10 +504,7 @@ function inputKind(o) {
   const kind = o.origin && o.origin.kind;
   const text = entryText(c);
   if (kind && kind !== 'human') return 'nonhuman';
-  if (kind === 'human') {
-    const rest = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-    return rest ? 'human' : 'nonhuman';
-  }
+  if (kind === 'human') return onlySystemReminders(c) ? 'nonhuman' : 'human';
   if (INJECTED_TEXT_RE.test(text)) return 'nonhuman';
   return null;
 }
@@ -518,7 +536,14 @@ function readTail(p, bytes) {
   } finally { fs.closeSync(fd); }
 }
 
-function transcriptFacts(tp, sinceMs, ignoreNonhuman = true) {
+function isVoidingToolUse(b, opts) {
+  if (!opts) return false;
+  if (opts.tools && opts.tools.has(b.name)) return true;
+  const cmd = b.input && typeof b.input.command === 'string' ? b.input.command : '';
+  return !!(b.name === 'Bash' && opts.bashRe && cmd && opts.bashRe.test(cmd));
+}
+
+function transcriptFacts(tp, sinceMs, ignoreNonhuman = true, voidOpts = null) {
   let text;
   let tailOnly = false;
   try { ({ text, tailOnly } = readTail(tp, TRANSCRIPT_TAIL_BYTES)); } catch (e) { return null; }
@@ -561,8 +586,11 @@ function transcriptFacts(tp, sinceMs, ignoreNonhuman = true) {
       const txt = Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n').trim() : (typeof c === 'string' ? c.trim() : '');
       if (txt) f.lastAssistantText = txt;
       if (t > since && Array.isArray(c)) {
-        const n = c.filter((b) => b && b.type === 'tool_use').length;
-        if (turn === 'nonhuman') f.nonhumanToolUseSince += n; else f.toolUseSince += n;
+        for (const b of c) {
+          if (!b || b.type !== 'tool_use') continue;
+          // A non-human turn's tool call still voids the pause when it changes things (edits, commits).
+          if (turn === 'nonhuman' && !isVoidingToolUse(b, voidOpts)) f.nonhumanToolUseSince += 1; else f.toolUseSince += 1;
+        }
       }
     }
   }
@@ -657,7 +685,7 @@ function assessQuiet({ sid, pid, transcriptPath, sinceMs, settings, nowMs = Date
   const facts = {};
   let gone = '';
   const on = (c) => s.checks.has(c);
-  const tf = transcriptPath ? transcriptFacts(transcriptPath, sinceMs, s.ignoreNonhumanInput) : null;
+  const tf = transcriptPath ? transcriptFacts(transcriptPath, sinceMs, s.ignoreNonhumanInput, s.nonhumanVoid) : null;
   const tfChecks = ['human', 'queue', 'progress', 'waiting'].filter(on);
   if (tfChecks.length && !tf) unknown.push(`${tfChecks.join('/')}: transcript ${transcriptPath ? `unreadable (${transcriptPath})` : 'path unknown'}`);
   let progressed = false;

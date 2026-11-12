@@ -395,6 +395,32 @@ describe('non-human input (peer, task-notification, injections)', () => {
     assert.equal(a.progressed, true);
   });
 
+  const toolN = (ms, name, input = {}) => ({ type: 'assistant', timestamp: iso(ms), message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } });
+
+  test('an image-only human input stays human', (t) => {
+    const img = { type: 'user', timestamp: iso(NOW - 100000), origin: { kind: 'human' }, message: { role: 'user', content: [{ type: 'image', source: {} }] } };
+    const a = facts([human(PAUSE_DONE - 5000), img, tool(NOW - 90000)], PAUSE_DONE, t);
+    assert.equal(a.progressed, true);
+    assert.equal(a.facts.human_since, 1);
+  });
+
+  test('a meta system-reminder line (no origin) in the middle of a human turn does not hand the turn to non-human', (t) => {
+    const note = { type: 'user', timestamp: iso(NOW - 95000), isMeta: true, message: { role: 'user', content: '<system-reminder>The user named this session</system-reminder>' } };
+    const a = facts([human(NOW - 100000), note, tool(NOW - 90000)], PAUSE_DONE, t);
+    assert.equal(a.progressed, true);
+  });
+
+  test('non-human turn: Edit and git commit void the pause; Read and SendMessage do not', (t) => {
+    const run = (call) => facts([human(PAUSE_DONE - 5000), peerMeta(NOW - 100000), call], PAUSE_DONE, t);
+    assert.equal(run(toolN(NOW - 90000, 'Edit')).progressed, true);
+    assert.equal(run(toolN(NOW - 90000, 'Bash', { command: 'cd x && git commit -m y' })).progressed, true);
+    assert.equal(run(toolN(NOW - 90000, 'Bash', { command: 'git status' })).progressed, false);
+    assert.equal(run(toolN(NOW - 90000, 'Read')).progressed, false);
+    assert.equal(run(toolN(NOW - 90000, 'SendMessage')).progressed, false);
+    // the lists are configurable
+    assert.equal(facts([human(PAUSE_DONE - 5000), peerMeta(NOW - 100000), toolN(NOW - 90000, 'Edit')], PAUSE_DONE, t, { quiet_nonhuman_void_tools: '' }).progressed, false);
+  });
+
   test('quiet_ignore_nonhuman_input: false keeps the old behaviour', (t) => {
     const lines = [human(PAUSE_DONE - 400000), say(PAUSE_DONE - 390000), taskNote(NOW - 100000), tool(NOW - 90000), say(NOW - 10000)];
     const off = facts(lines, PAUSE_DONE, t, { quiet_ignore_nonhuman_input: false });

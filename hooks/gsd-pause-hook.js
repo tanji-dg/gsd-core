@@ -590,7 +590,7 @@ function repauseVerdict(state, q, transcriptPath, nowMs, overThreshold = false) 
   if (overThreshold) return { ask: true, over: true };
   const last = Date.parse(state.last_repause_at || '');
   if (Number.isFinite(last) && nowMs - last < q.repauseGapMs) return { ask: false, why: `last repause ${Math.round((nowMs - last) / 60000)} min ago < ${q.repauseGapMs / 60000} min` };
-  const tf = transcriptPath ? transcriptFacts(transcriptPath, nowMs, q.ignoreNonhumanInput) : null;
+  const tf = transcriptPath ? transcriptFacts(transcriptPath, nowMs, q.ignoreNonhumanInput, q.nonhumanVoid) : null;
   if (tf && tf.lastHumanMs !== null && nowMs - tf.lastHumanMs < q.humanMs) {
     return { ask: false, why: `the human is active (last input ${Math.round((nowMs - tf.lastHumanMs) / 1000)} s ago < ${q.humanMs / 1000} s)` };
   }

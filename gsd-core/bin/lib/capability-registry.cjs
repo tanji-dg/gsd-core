@@ -599,6 +599,16 @@ const capabilities = {
         "default": true,
         "description": "Quiet gate: true = input that is not a human's (peer / cross-session messages, task-notifications and SubagentHandback, autopause / csm injections, system-reminder-only lines) does not count as the human's activity (the human check ignores the replies to it) and the tool calls that answer it do not void the pause (progress). false = the old behaviour (replies to such input extend the human check; every tool call after the pause voids it)."
       },
+      "autopause.quiet_nonhuman_void_tools": {
+        "type": "string",
+        "default": "Edit,Write,MultiEdit,NotebookEdit",
+        "description": "Quiet gate (with quiet_ignore_nonhuman_input): comma-separated tool names that still void a done pause when called in a turn answering non-human input."
+      },
+      "autopause.quiet_nonhuman_void_bash_re": {
+        "type": "string",
+        "default": "\\bgit\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\\b",
+        "description": "Quiet gate (with quiet_ignore_nonhuman_input): a Bash command matching this regular expression, called in a turn answering non-human input, still voids a done pause."
+      },
       "autopause.quiet_poll_s": {
         "type": "number",
         "default": 60,
@@ -5307,6 +5317,8 @@ const configKeys = {
   "autopause.quiet_idle_s": "autopause",
   "autopause.quiet_human_s": "autopause",
   "autopause.quiet_ignore_nonhuman_input": "autopause",
+  "autopause.quiet_nonhuman_void_tools": "autopause",
+  "autopause.quiet_nonhuman_void_bash_re": "autopause",
   "autopause.quiet_poll_s": "autopause",
   "autopause.quiet_max_wait_min": "autopause",
   "autopause.quiet_subagent_stale_h": "autopause",
@@ -5579,6 +5591,18 @@ const configSchema = {
     "type": "boolean",
     "default": true,
     "description": "Quiet gate: true = input that is not a human's (peer / cross-session messages, task-notifications and SubagentHandback, autopause / csm injections, system-reminder-only lines) does not count as the human's activity (the human check ignores the replies to it) and the tool calls that answer it do not void the pause (progress). false = the old behaviour (replies to such input extend the human check; every tool call after the pause voids it)."
+  },
+  "autopause.quiet_nonhuman_void_tools": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "Edit,Write,MultiEdit,NotebookEdit",
+    "description": "Quiet gate (with quiet_ignore_nonhuman_input): comma-separated tool names that still void a done pause when called in a turn answering non-human input."
+  },
+  "autopause.quiet_nonhuman_void_bash_re": {
+    "owner": "autopause",
+    "type": "string",
+    "default": "\\bgit\\s+(commit|merge|rebase|cherry-pick|push|reset|checkout)\\b",
+    "description": "Quiet gate (with quiet_ignore_nonhuman_input): a Bash command matching this regular expression, called in a turn answering non-human input, still voids a done pause."
   },
   "autopause.quiet_poll_s": {
     "owner": "autopause",
