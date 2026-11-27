@@ -79,8 +79,9 @@ directory of `autopause.pending_file`, default `.claude/gsd-resume/`):
 - `.planning/config.json` → report the effective `autopause.*` values (`threshold_used_pct`
   defaults to `100 − hooks.context_critical_threshold`, i.e. 75; empty `*_command` keys mean
   "that step is manual")
-- `<dir>/state.$CLAUDE_CODE_SESSION_ID.json` → `phase` (`pause-requested` / `clear-spawned`),
-  `requested_at`, `used`, `manual`
+- `<dir>/state.$CLAUDE_CODE_SESSION_ID.json` → `phase` (`pause-requested` / `clear-deferred` /
+  `clear-spawned` / `repause-needed` / `clear-abandoned`), `requested_at`, `used`, `manual`, and
+  for `clear-deferred` the `reason` the quiet gate is still waiting on
 - `<dir>/pending.json` and `<dir>/resumed.json` if present (a pending record addressed to
   another `claude_pid` is another session's business — say so, do not touch it)
 - the unclaimed handoffs: run `gsd_run state sessions --raw` (fallback:
@@ -105,10 +106,12 @@ commit. The Stop after that commit sees the requested handoff and spawns
 ### Step 2c -- log
 
 ```bash
-tail -n 40 "<dir>/gsd-pause-hook.log" "<dir>/gsd-resume-hook.log" 2>/dev/null || true
+tail -n 40 "<dir>/gsd-pause-hook.log" "<dir>/gsd-resume-hook.log" "<dir>/tmux-clear.log" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/logs/gsd-autopause.log" 2>/dev/null || true
 ```
 
-Summarise: last request, last spawn, last resume, any line starting with `★`.
+Summarise: last request, last deferral reason (`clear-deferred:`), last spawn, last resume (and
+whether the resume prompt was typed), any `FAIL`/`★` line, and any "autopause.enabled is not true"
+line for this session (the hook found the project but autopause is off there).
 
 ---
 
@@ -125,6 +128,16 @@ Summarise: last request, last spawn, last resume, any line starting with `★`.
 - **If the resume hook stops** (another session claimed the role first, the rename failed,
   `state session-resume` failed), the `.latest.*` files are still there — the fresh session
   gets a one-line listing and `/gsd:resume-work` picks up by hand.
+- **Quiet gate.** A done pause is cleared only when the session is quiet (idle ≥ 60 s, no
+  background Bash shells, no unfinished subagent, 5 min since your last input, nothing queued).
+  If the conversation moves on meanwhile the pause is void; a later Stop asks for it again once you
+  have been quiet for a while (at most twice, 20 min apart);
+  after 2 h without quiet nothing is cleared and notify_command reports it. Tune or switch off with
+  `autopause.quiet_*`.
+- **Resume prompt.** After `/clear` the clear command types `autopause.resume_prompt` (default
+  `/<resume_skill>`) into the fresh session — unless you typed something first.
+- **`cd` is fine.** The hooks find the project from `CLAUDE_PROJECT_DIR` or the nearest parent
+  with `.planning/config.json`, so a session working in `.planning/` is still paused.
 - **`stop_hook_active`**: the Stop that follows the hook's own block never blocks again, so
   a session cannot be caught in a request loop.
 - Every step is logged; every failure lands in the injected context line starting with `★`.
