@@ -276,7 +276,7 @@ If all phases are complete:
 → Next action: `/gsd:complete-milestone`
 
 **Route 8: Paused → resume**
-If this session's own handoff exists — `.planning/HANDOFF.${CLAUDE_CODE_SESSION_ID}.json`, or `HANDOFF.latest.<role_id>.json` for this session's role (`gsd_run state sessions --raw` → `paused: true`) — or, legacy, STATE.md shows paused_at:
+If `.planning/HANDOFF.json` exists or STATE.md shows paused_at — in practice this means this session's own handoff: `.planning/HANDOFF.${CLAUDE_CODE_SESSION_ID}.json`, or `HANDOFF.latest.<role_id>.json` for this session's role (`gsd_run state sessions --raw` → `paused: true`; the legacy unkeyed `.planning/HANDOFF.json` also counts):
 → Next action: `/gsd:resume-work`
 (Other sessions' `HANDOFF*.json` in a shared `.planning/` do not pause this session.)
 </step>

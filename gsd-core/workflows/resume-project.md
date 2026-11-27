@@ -116,8 +116,8 @@ done 2>/dev/null || true
 #   sessions[].continue_here_path — its .continue-here twin, already located
 #   paused                        — true iff one of the is_self entries has a handoff
 # Pass --role-id when the user already said which role to resume as.
-gsd_run state sessions ${session_id:+--session "$session_id"} --raw 2>/dev/null || true
-
+# (The structured view comes from `gsd_run state sessions --raw`; keep it OUT
+# of this discovery block, which must run on shell builtins alone — #4805.)
 # Check for continue-here files (phase + non-phase + legacy fallback), three levels below .planning.
 # Guarded glob loops, not `find` and not a chained `ls` of bare globs (#4805, #3689):
 #  - a chained `ls` of bare globs aborts under zsh's default NOMATCH on the first miss, silently
@@ -336,7 +336,7 @@ shopt -s nullglob 2>/dev/null; setopt NULL_GLOB 2>/dev/null
 PLANNING_ROOT=$(gsd_run query planning.inspect ${GSD_WS:+--ws=${GSD_WS##* }} --pick generated_from.planning_root)
 : "${PLANNING_ROOT:?}"
 CONSUMED=()
-for f in .planning/HANDOFF*.json .planning/.continue-here*.md "${PLANNING_ROOT}"/*/.continue-here*.md "${PLANNING_ROOT}"/*/*/.continue-here*.md; do
+for f in .planning/HANDOFF.json .planning/.continue-here*.md "${PLANNING_ROOT}"/*/.continue-here*.md "${PLANNING_ROOT}"/*/*/.continue-here*.md; do
   [ -e "$f" ] || continue
   rm -f "$f" && CONSUMED+=("${f#"$PWD"/}")
 done
