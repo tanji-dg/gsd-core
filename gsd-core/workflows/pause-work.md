@@ -83,7 +83,7 @@ If phase is detected, proceed with phase handoff path. Otherwise use the first m
 # the committed handoff is then left for a manual /clear + /gsd-resume-work.
 # The hook ships with the installed hook bundle: the plugin root, the config root, or a --local .claude/.
 pause_hook=""
-for cand in "${CLAUDE_PLUGIN_ROOT:-}/hooks/gsd-pause-hook.js" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/gsd-pause-hook.js" ".claude/hooks/gsd-pause-hook.js"; do
+for cand in "${CLAUDE_PLUGIN_ROOT:-}/hooks/gsd-pause-hook.js" "${CLAUDE_CONFIG_DIR:-$(printf '%s' "$HOME")/.claude}/hooks/gsd-pause-hook.js" ".claude/hooks/gsd-pause-hook.js"; do
   [ -f "$cand" ] && { pause_hook="$cand"; break; }
 done
 if [ -n "$pause_hook" ]; then
@@ -342,7 +342,7 @@ Rules:
 
 <step name="commit">
 ```bash
-gsd_run query commit "docs(pause): [context-name] paused at [X]/[Y]" --files [handoff-path with ${continue_here_name}] .planning/${handoff_json_name} ${session_id:+.planning/sessions/${session_id}.json}
+gsd_run query commit "docs(pause): [context-name] paused at [X]/[Y]" --files "[handoff-path with ${continue_here_name}]" ".planning/${handoff_json_name}" ${session_id:+.planning/sessions/${session_id}.json}
 ```
 (`.planning/sessions/<session_id>.json` is included only when `state record-session` reported a `session_record`.)
 </step>

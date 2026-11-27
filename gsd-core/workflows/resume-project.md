@@ -169,7 +169,7 @@ fi
   - Leave `HANDOFF.claimed.*` files alone unless the `<session_id>` in the name is this session's — they are another session's in-progress resumption.
 - **Claim a role-keyed handoff before reading it** — rename, don't copy, so two sessions resuming the same role at once cannot both succeed (rename is atomic; the loser gets a missing-file error and must re-list):
   ```bash
-  mv .planning/HANDOFF.latest.${role_id}.json ".planning/HANDOFF.claimed.${role_id}.${session_id}.json"
+  mv ".planning/HANDOFF.latest.${role_id}.json" ".planning/HANDOFF.claimed.${role_id}.${session_id}.json"
   ```
   Do the same for the matching `.continue-here.latest.${role_id}.md` (in the phase dir or wherever it was found). If the `mv` fails because the file is gone, another session claimed the role — report that and stop; do not fall back to reading its `claimed.*` copy.
 - Parse `status`, `phase`, `plan`, `task`, `total_tasks`, `next_action`
@@ -392,10 +392,10 @@ Before proceeding to routed workflow, record the resumption for THIS session —
 gsd_run state session-resume \
   ${session_id:+--session "$session_id"} \
   ${role_id:+--role "[restored role verbatim]" --role-id "$role_id"} \
-  --action "[routed action, e.g. execute-phase 3]" \
-  [--handoff .planning/HANDOFF.<other>.json   # only when adopting another session's handoff] \
-  [--keep-handoff                             # only when NOT consuming the handoff]
+  --action "[routed action, e.g. execute-phase 3]"
 ```
+
+Add `--handoff .planning/HANDOFF.<other>.json` only when adopting another session's handoff; add `--keep-handoff` only when NOT consuming the handoff.
 
 What it does (so you don't do any of it by hand):
 - Records `Stopped at: Session resumed, proceeding to [action]` + `Last session` in STATE.md's `## Session` block **and** in this session's own record `.planning/sessions/<session_id>.json` (`session_record` in the output).

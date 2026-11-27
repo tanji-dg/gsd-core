@@ -590,7 +590,7 @@ describe('#6431: next, pause-work and resume agree on the pause record', () => {
     assert.ok(pause.includes(RECORD), 'pause-work must name the record');
     // The record is session/role-keyed on this fork; the unkeyed
     // `.planning/HANDOFF.json` is the legacy fallback (checked above).
-    assert.match(pause, /gsd_run query commit "docs\(pause\):[^\n]*--files \[handoff-path with \$\{continue_here_name\}\] \.planning\/\$\{handoff_json_name\}/);
+    assert.match(pause, /gsd_run query commit "docs\(pause\):[^\n]*--files "\[handoff-path with \$\{continue_here_name\}\]" "\.planning\/\$\{handoff_json_name\}"/);
   });
 
   test('the consume step removes the handoff and every checkpoint it resumed from, commits the removal, and leaves other files', (t) => {
