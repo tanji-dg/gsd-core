@@ -107,7 +107,11 @@ commit. The Stop after that commit sees the requested handoff and spawns
 ### Step 2c -- log
 
 ```bash
-LOG_DIR="${CLAUDE_CONFIG_DIR:-__GSD_PI_ENGINE_ROOT__}/logs"
+# The hook logs under claudeHome(): CLAUDE_CONFIG_DIR when set, else the default
+# config home. Keep the `${HOME}/.claude` spelling — the Pi build rewrites the
+# shorthand HOME-anchored form to its engine root, which is not where the hook
+# writes.
+LOG_DIR="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/logs"
 ALOG=autopause
 tail -n 40 "<dir>/gsd-pause-hook.log" "<dir>/gsd-resume-hook.log" "<dir>/tmux-clear.log" "$LOG_DIR/gsd-$ALOG.log" 2>/dev/null || true
 ```
