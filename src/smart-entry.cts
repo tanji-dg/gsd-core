@@ -451,7 +451,9 @@ export function detectSignals(cwd: string, now: () => number = Date.now): SmartE
   // #6431: `/gsd-pause-work` never writes `paused_at`; what it always writes is the ROOT `.planning/HANDOFF.json` (whatever scope
   // the human-readable `.continue-here.md` lands in, and under a workstream too), and `/gsd-resume-work` consumes it. That file
   // IS the recorded pause, so it classifies as paused alongside the STATE.md field, and a resume routes forward again.
-  const handoffPresent = hasPlanning && fs.existsSync(path.join(cwd, '.planning', 'HANDOFF.json'));
+  // Its body must name no session/role: once it names another one, the file is that session's keyed handoff under a legacy
+  // name, and pausing THIS session on it would contradict `state sessions` (the same predicate, `unnamedRootHandoffExists`).
+  const handoffPresent = hasPlanning && sessionStore.unnamedRootHandoffExists(cwd);
   // Pause also covers this session's own keyed handoff (HANDOFF.<session_id>.json,
   // HANDOFF.latest.<role_id>.json, ...) while the unnamed root file above stays the
   // record pause-work writes under Codex/OpenCode. One predicate feeds both the

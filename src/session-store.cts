@@ -384,6 +384,19 @@ export function ownHandoffExists(cwd: string, sessionId: string | null, roleId?:
 }
 
 /**
+ * The pause record pause-work writes when the session has no id/role to key it
+ * by (Codex, OpenCode): the legacy root `.planning/HANDOFF.json`. It belongs to
+ * whichever session asks, so it pauses every session — but only while its body
+ * names no session or role. Once the body names one (`{"session_id":"OTHER"}`,
+ * `{"role_id":"dev"}`), the file is that session's keyed handoff under a legacy
+ * name, and another session is not paused by it (#6431 vs the per-session
+ * model). One predicate so `state sessions` and smart entry cannot disagree.
+ */
+export function unnamedRootHandoffExists(cwd: string): boolean {
+  return listHandoffs(cwd).some((entry) => entry.kind === 'legacy' && !entry.session_id && !entry.role_id);
+}
+
+/**
  * The `.continue-here*.md` twin of a handoff — searched to the same depth as
  * resume-project.md's `find .planning -maxdepth 3`. Returns the first match
  * for the session id (`.continue-here.<sid>.md`) or role

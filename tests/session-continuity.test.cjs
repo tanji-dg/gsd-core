@@ -593,4 +593,31 @@ describe('smart-entry: paused is per session', () => {
       if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = saved;
     }
   });
+
+  test('an unnamed root HANDOFF.json gives smart entry and state sessions the same answer', (t) => {
+    const cases = [
+      ['pause-work fallback (session_id unknown)', { session_id: 'unknown' }, true],
+      ['a bare body', { status: 'paused' }, true],
+      ['the body names another session', { session_id: 'OTHER' }, false],
+      ['the body names a role id', { role_id: 'dev' }, false],
+      ['the body names a role verbatim', { role: 'dev' }, false],
+    ];
+    for (const [label, body, expected] of cases) {
+      const dir = createTempProject('gsd-pause-parity-');
+      t.after(() => cleanup(dir));
+      fs.writeFileSync(statePath(dir), STATE_LEGACY_PAUSED.replace('status: paused', 'status: executing'));
+      writeHandoff(dir, 'HANDOFF.json', body);
+      const saved = process.env.CLAUDE_CODE_SESSION_ID;
+      try {
+        process.env.CLAUDE_CODE_SESSION_ID = 'A';
+        const smart = detectSignals(dir).paused;
+        const verb = JSON.parse(runGsdTools(['state', 'sessions', '--session', 'A', '--raw'], dir).output).paused;
+        assert.equal(smart, expected, `${label}: smart entry`);
+        assert.equal(verb, expected, `${label}: state sessions`);
+        assert.equal(smart, verb, `${label}: the two agree`);
+      } finally {
+        if (saved === undefined) delete process.env.CLAUDE_CODE_SESSION_ID; else process.env.CLAUDE_CODE_SESSION_ID = saved;
+      }
+    }
+  });
 });
