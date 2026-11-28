@@ -137,8 +137,7 @@ line for this session (the hook found the project but autopause is off there).
   have been quiet for a while (at most twice, 20 min apart);
   after 2 h without quiet nothing is cleared and notify_command reports it. Tune or switch off with
   `autopause.quiet_*`.
-- **Resume prompt.** After `/clear` the clear command types `autopause.resume_prompt` (default
-  `/<resume_skill>`) into the fresh session — unless you typed something first.
+- **Resume prompt.** After `/clear` the clear command types `autopause.resume_prompt` into the fresh session — unless you typed something first. The setting defaults to empty: then it types `/<resume_skill>` when `autopause.resume_skill` is set, and otherwise the generic `Resume from the injected handoff: start from its next action.` line.
 - **`cd` is fine.** The hooks find the project from `CLAUDE_PROJECT_DIR` or the nearest parent
   with `.planning/config.json`, so a session working in `.planning/` is still paused.
 - **`stop_hook_active`**: the Stop that follows the hook's own block never blocks again, so
