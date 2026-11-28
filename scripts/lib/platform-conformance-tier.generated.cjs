@@ -314,6 +314,7 @@ module.exports = {
   "tests/section-manifest-init-facts.test.cjs",
   "tests/security.test.cjs",
   "tests/self-test-report-policy.test.cjs",
+  "tests/session-continuity-workflows.test.cjs",
   "tests/settings-jsonc.test.cjs",
   "tests/sh-hook-paths.test.cjs",
   "tests/shared-hooks-dir-resolution.test.cjs",

@@ -626,7 +626,7 @@ describe('#6431: next, pause-work and resume agree on the pause record', () => {
       assert.ok(fs.existsSync(path.join(project, kept)), `${kept} must be left alone`);
     }
     const committed = fs.readFileSync(calls, 'utf8');
-    assert.match(committed, /docs\(resume\): consume the pause handoff --files/);
+    assert.match(committed, /docs\(resume\): consume the pause handoff --files-removed/);
     for (const rel of ['.planning/HANDOFF.json', '.planning/.continue-here.md', '.planning/phases/02-two/.continue-here.md', '.planning/spikes/SPIKE-001/.continue-here.md']) {
       assert.ok(committed.includes(rel), `the commit names ${rel}`);
     }
