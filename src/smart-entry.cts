@@ -452,6 +452,12 @@ export function detectSignals(cwd: string, now: () => number = Date.now): SmartE
   // the human-readable `.continue-here.md` lands in, and under a workstream too), and `/gsd-resume-work` consumes it. That file
   // IS the recorded pause, so it classifies as paused alongside the STATE.md field, and a resume routes forward again.
   const handoffPresent = hasPlanning && fs.existsSync(path.join(cwd, '.planning', 'HANDOFF.json'));
+  // Pause also covers this session's own keyed handoff (HANDOFF.<session_id>.json,
+  // HANDOFF.latest.<role_id>.json, ...) while the unnamed root file above stays the
+  // record pause-work writes under Codex/OpenCode. One predicate feeds both the
+  // no-STATE.md branch and the STATE.md branch so they cannot disagree.
+  const ownHandoffPresent = sessionStore.ownHandoffExists(cwd, sessionStore.resolveSessionId(null));
+  const pauseRecordPresent = handoffPresent || ownHandoffPresent;
 
   const empty: SmartEntrySignals = {
     current_phase: null,
@@ -462,7 +468,7 @@ export function detectSignals(cwd: string, now: () => number = Date.now): SmartE
     has_roadmap: hasRoadmap,
     git_dirty: git.dirty,
     git_unpushed: git.unpushed,
-    paused: handoffPresent,
+    paused: pauseRecordPresent,
     blockers: [],
     has_git: git.has_git,
     verify_failed: false,
@@ -523,11 +529,12 @@ export function detectSignals(cwd: string, now: () => number = Date.now): SmartE
     for (const item of items) blockers.push(item.replace(/^-\s+/, '').trim());
   }
 
-  // Pause is per session: an explicit `Paused At:` line still counts, but the
-  // canonical signal is this session's own handoff file under .planning/
-  // (session-store.cts). Another session's handoff does NOT pause this one.
-  const paused = Boolean(pausedAtRaw && pausedAtRaw.trim())
-    || sessionStore.ownHandoffExists(cwd, sessionStore.resolveSessionId(null));
+  // Pause is per session: an explicit `Paused At:` line still counts, as does the
+  // unnamed root handoff pause-work writes when it has no session/role key
+  // (Codex, OpenCode). Otherwise the signal is this session's own keyed handoff
+  // file under .planning/ (session-store.cts) — another session's keyed handoff
+  // does NOT pause this one. Same predicate as the no-STATE.md branch above.
+  const paused = Boolean(pausedAtRaw && pausedAtRaw.trim()) || pauseRecordPresent;
 
   // Stale = no recorded activity for IDLE_STALE_MS. Used only by idle-stranded.
   // Computed here (with the clock seam) so the pure classify() stays a function

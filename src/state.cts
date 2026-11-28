@@ -2875,7 +2875,13 @@ function cmdStateSessions(cwd: string, options: StateSessionsOptions, raw: boole
     record_path: view.record_path ? toPosixPath(path.relative(cwd, view.record_path)) : null,
   }));
   // Always JSON — like `state json`, the payload IS the answer; `--raw` has no scalar projection.
-  output({ self, paused: sessions.some((v) => v.is_self && v.paused), sessions }, raw, undefined);
+  // A pause is this session's own keyed handoff, OR the unnamed root
+  // `.planning/HANDOFF.json` pause-work writes under Codex/OpenCode (it has no
+  // session/role identity to match, so it belongs to whichever session asks) —
+  // the same predicate smart-entry uses. A legacy file whose body names another
+  // session stays that session's, so `is_self` rightly leaves it out.
+  const unnamedRootPause = sessions.some((v) => v.paused && v.legacy && !v.session_id && !v.role_id);
+  output({ self, paused: unnamedRootPause || sessions.some((v) => v.is_self && v.paused), sessions }, raw, undefined);
 }
 
 /**

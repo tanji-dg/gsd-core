@@ -475,6 +475,18 @@ describe('state sessions', () => {
     const other = JSON.parse(runGsdTools(['state', 'sessions', '--session', 'Z'], dir).output);
     assert.equal(other.paused, false);
   });
+
+  test('an unnamed root HANDOFF.json pauses the session (Codex/OpenCode pause-work)', (t) => {
+    const dir = createTempProject('gsd-sessions-unnamed-');
+    t.after(() => cleanup(dir));
+    fs.writeFileSync(statePath(dir), STATE_LEGACY_PAUSED.replace('status: paused', 'status: executing'));
+    writeHandoff(dir, 'HANDOFF.json', { status: 'paused' });
+
+    const out = JSON.parse(runGsdTools(['state', 'sessions', '--session', 'A', '--raw'], dir).output);
+    assert.equal(out.paused, true, 'the unnamed root record is the pause, whatever the session id');
+    const legacy = out.sessions.find((v) => v.legacy);
+    assert.equal(legacy.is_self, false, 'it names no session, so it is not keyed to A');
+  });
 });
 
 // ---------------------------------------------------------------------------
