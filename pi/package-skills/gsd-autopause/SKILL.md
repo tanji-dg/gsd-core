@@ -107,7 +107,9 @@ commit. The Stop after that commit sees the requested handoff and spawns
 ### Step 2c -- log
 
 ```bash
-tail -n 40 "<dir>/gsd-pause-hook.log" "<dir>/gsd-resume-hook.log" "<dir>/tmux-clear.log" "${CLAUDE_CONFIG_DIR:-__GSD_PI_ENGINE_ROOT__}/logs/skill:gsd-autopause.log" 2>/dev/null || true
+LOG_DIR="${CLAUDE_CONFIG_DIR:-__GSD_PI_ENGINE_ROOT__}/logs"
+ALOG=autopause
+tail -n 40 "<dir>/gsd-pause-hook.log" "<dir>/gsd-resume-hook.log" "<dir>/tmux-clear.log" "$LOG_DIR/gsd-$ALOG.log" 2>/dev/null || true
 ```
 
 Summarise: last request, last deferral reason (`clear-deferred:`), last spawn, last resume (and
